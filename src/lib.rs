@@ -1731,27 +1731,37 @@ impl Application for App {
                 }
                 Message::Config(update.config)
             }),
-            Subscription::run_with(TypeId::of::<GilrsSubscription>(), |_| {
-                stream::channel(
-                    128,
-                    |mut output: futures::channel::mpsc::Sender<Message>| async move {
-                        tokio::task::spawn_blocking(move || {
-                            let mut gilrs = gilrs::Gilrs::new().unwrap();
-                            loop {
-                                // Examine new events
-                                while let Some(event) = gilrs.next_event_blocking(None) {
-                                    futures::executor::block_on(async {
-                                        output.send(Message::Gilrs(event)).await
-                                    })
-                                    .unwrap();
+            // The gamepad library wakes up many times a second, even without a gamepad. The tablet
+            // layout cannot be used with one anyway.
+            if self.config.tablet_layout {
+                Subscription::none()
+            } else {
+                Subscription::run_with(TypeId::of::<GilrsSubscription>(), |_| {
+                    stream::channel(
+                        128,
+                        |mut output: futures::channel::mpsc::Sender<Message>| async move {
+                            tokio::task::spawn_blocking(move || {
+                                let mut gilrs = gilrs::Gilrs::new().unwrap();
+                                loop {
+                                    // Examine new events
+                                    while let Some(event) = gilrs.next_event_blocking(None) {
+                                        if futures::executor::block_on(
+                                            output.send(Message::Gilrs(event)),
+                                        )
+                                        .is_err()
+                                        {
+                                            // The tablet layout was turned on
+                                            return;
+                                        }
+                                    }
                                 }
-                            }
-                        })
-                        .await
-                        .unwrap();
-                    },
-                )
-            }),
+                            })
+                            .await
+                            .unwrap();
+                        },
+                    )
+                })
+            },
             if let Some(ime_timeout) = self.ime_timeout {
                 Subscription::run_with(ime_timeout, |&ime_timeout| {
                     stream::channel(
