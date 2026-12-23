@@ -806,6 +806,10 @@ impl App {
         match touch {
             Touch::Down(finger, point) => {
                 let point = point.unwrap_or(self.tablet.pointer);
+                // While a finger is on the keyboard, others beside it are reported here as well
+                if point.y < 0.0 {
+                    return Task::none();
+                }
                 if let Some(popup) = &self.tablet.popup {
                     let option = popup.option_at(point);
                     if let Some(option) = option {
