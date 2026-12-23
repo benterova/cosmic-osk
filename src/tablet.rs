@@ -66,6 +66,13 @@ const REPEAT: Duration = Duration::from_millis(50);
 const CURSOR_STEP: Size = Size::new(16.0, 26.0);
 /// How far a finger moves on a row of extra keys to change its page or to fold the letters away
 const SWIPE: f32 = 44.0;
+/// A finger that goes down by `SWIPE` within this time throws the keyboard away. A slower one
+/// looks for its key.
+const THROW: Duration = Duration::from_millis(300);
+/// Speed in pixels per second at which a lifted finger takes the keyboard with it
+const THROW_SPEED: f32 = 250.0;
+/// Speed in pixels per second at which the keyboard slides out or back
+const SLIDE_SPEED: f32 = 2400.0;
 /// A new window tells the purpose of its text field at about the same time as it gets the focus
 const FOCUS_GRACE: Duration = Duration::from_millis(300);
 /// Sizes that can be set, in percent
@@ -432,6 +439,8 @@ pub enum Msg {
     LongPress(Instant),
     /// The next press of a key that the keyboard repeats
     Repeat(Instant),
+    /// The next frame of the keyboard that slides out or back
+    Slide(Instant),
     Output(WlOutput, Option<Size>),
     /// The windows that have the focus
     Windows(Vec<Window>),
@@ -456,6 +465,8 @@ struct Press {
     key: Key,
     rect: Rectangle,
     since: Instant,
+    /// When the finger came down, also if it went on to another key
+    began: Instant,
     start: Point,
     /// Index of the row above the letters that the key is in
     strip: Option<usize>,
@@ -473,6 +484,19 @@ impl Press {
         self.key.cap.is_arrow() || self.strip.is_some() && matches!(self.key.cap, Cap::Hold(_))
     }
 
+    /// Whether a finger at `point` throws the keyboard away
+    fn is_thrown(&self, point: Point, now: Instant) -> bool {
+        let moved = point - self.start;
+        self.strip.is_none()
+            && self.gesture == Gesture::None
+            && self.held.is_empty()
+            && self.key.cap != Cap::Voice
+            && !self.key.cap.is_arrow()
+            && moved.y >= SWIPE
+            && moved.y > 1.5 * moved.x.abs()
+            && now.saturating_duration_since(self.began) <= THROW
+    }
+
     /// Whether the key types something when the finger lifts
     fn types_on_release(&self) -> bool {
         match self.key.cap {
@@ -480,6 +504,88 @@ impl Press {
             Cap::Hold(_) => self.is_deferred() && self.gesture == Gesture::None,
             _ => false,
         }
+    }
+}
+
+/// The keyboard on its way down
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    /// It follows a finger
+    Finger {
+        finger: Option<Finger>,
+        /// Where the finger took it
+        from: f32,
+        offset: f32,
+        speed: f32,
+        last: Instant,
+    },
+    /// It slides out of the display, or back when `out` is false
+    Slide {
+        offset: f32,
+        out: bool,
+        last: Option<Instant>,
+    },
+}
+
+impl Drag {
+    fn offset(&self) -> f32 {
+        match self {
+            Drag::Finger { offset, .. } | Drag::Slide { offset, .. } => *offset,
+        }
+    }
+
+    fn follow(&mut self, y: f32, now: Instant) {
+        if let Drag::Finger {
+            from,
+            offset,
+            speed,
+            last,
+            ..
+        } = self
+        {
+            let next = (y - *from).max(0.0);
+            let time = now.saturating_duration_since(*last).as_secs_f32();
+            // Several moves can arrive at once: the last one counts, the speed is averaged
+            if time >= 0.004 {
+                *speed = 0.5 * *speed + 0.5 * (next - *offset) / time;
+                *last = now;
+            }
+            *offset = next;
+        }
+    }
+
+    /// The finger lifts
+    fn release(&self, height: f32, now: Instant) -> Self {
+        let out = match self {
+            Drag::Finger {
+                offset,
+                speed,
+                last,
+                ..
+            } => {
+                let resting = now.saturating_duration_since(*last) > Duration::from_millis(80);
+                let speed = if resting { 0.0 } else { *speed };
+                speed > THROW_SPEED || speed > -THROW_SPEED && *offset > height * 0.25
+            }
+            Drag::Slide { out, .. } => *out,
+        };
+        Drag::Slide {
+            offset: self.offset(),
+            out,
+            last: None,
+        }
+    }
+
+    /// Move on by one frame. Returns whether it arrived.
+    fn slide(&mut self, height: f32, now: Instant) -> bool {
+        let Drag::Slide { offset, out, last } = self else {
+            return false;
+        };
+        let time = last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
+        *last = Some(now);
+        let step = SLIDE_SPEED * time.min(0.05);
+        *offset = if *out { *offset + step } else { *offset - step }.clamp(0.0, height);
+        *offset == if *out { height } else { 0.0 }
     }
 }
 
@@ -541,6 +647,7 @@ pub struct Tablet {
     visiting: Option<String>,
     presses: Vec<Press>,
     popup: Option<Popup>,
+    drag: Option<Drag>,
     pointer: Point,
     outputs: HashMap<WlOutput, Size>,
     voice_key: bool,
@@ -629,6 +736,7 @@ impl Tablet {
         self.visiting = None;
         self.presses.clear();
         self.popup = None;
+        self.drag = None;
     }
 
     fn latch(&self, modifier: Modifier) -> LatchState {
@@ -1514,6 +1622,15 @@ impl App {
                     tasks.push(self.abort_voice(finger));
                     self.release_voice_key();
                 }
+                match self.tablet.drag {
+                    Some(Drag::Slide { out: false, .. }) => self.tablet.drag = None,
+                    // The end of the last touch got lost
+                    Some(Drag::Finger { finger: old, .. }) if old == finger => {
+                        self.tablet.drag = None;
+                    }
+                    Some(_) => return Task::batch(tasks),
+                    None => (),
+                }
                 // While a finger is on the keyboard, others beside it are reported here as well
                 if point.y < 0.0 {
                     return Task::batch(tasks);
@@ -1550,6 +1667,7 @@ impl App {
                     key,
                     rect,
                     since,
+                    began: since,
                     start: point,
                     strip,
                     gesture: Gesture::None,
@@ -1575,6 +1693,32 @@ impl App {
             Touch::Move(finger, point) => {
                 if finger.is_none() {
                     self.tablet.pointer = point;
+                }
+                let now = Instant::now();
+                if let Some(drag) = &mut self.tablet.drag {
+                    if matches!(drag, Drag::Finger { finger: of, .. } if *of == finger) {
+                        drag.follow(point.y, now);
+                    }
+                    return Task::none();
+                }
+                if let [press] = &self.tablet.presses[..]
+                    && press.finger == finger
+                    && press.is_thrown(point, now)
+                {
+                    let press = self.tablet.presses.remove(0);
+                    if let Some((modifier, latch)) = press.key.cap.modifier().zip(press.undo) {
+                        self.tablet.latches[modifier as usize] = latch;
+                    }
+                    self.tablet.popup = None;
+                    let time = now.saturating_duration_since(press.began).as_secs_f32();
+                    self.tablet.drag = Some(Drag::Finger {
+                        finger,
+                        from: point.y,
+                        offset: 0.0,
+                        speed: (point.y - press.start.y) / time.max(0.01),
+                        last: now,
+                    });
+                    return Task::none();
                 }
                 if let Some(popup) = &mut self.tablet.popup
                     && popup.finger == Some(finger)
@@ -1618,6 +1762,12 @@ impl App {
                 }
             }
             Touch::Up(finger) => {
+                if let Some(drag) = &mut self.tablet.drag
+                    && matches!(drag, Drag::Finger { finger: of, .. } if *of == finger)
+                {
+                    *drag = drag.release(self.surface_rect.height, Instant::now());
+                    return Task::none();
+                }
                 if let Some(popup) = &mut self.tablet.popup
                     && popup.finger == Some(finger)
                 {
@@ -1638,6 +1788,15 @@ impl App {
                 }
             }
             Touch::Cancel(finger) => {
+                if let Some(drag) = &mut self.tablet.drag
+                    && matches!(drag, Drag::Finger { finger: of, .. } if *of == finger)
+                {
+                    *drag = Drag::Slide {
+                        offset: drag.offset(),
+                        out: false,
+                        last: None,
+                    };
+                }
                 self.tablet
                     .popup
                     .take_if(|popup| popup.finger == Some(finger));
@@ -1694,6 +1853,17 @@ impl App {
                     && let Cap::Hold(name) = press.key.cap
                 {
                     self.repeat_tablet_key(name);
+                }
+            }
+            Msg::Slide(now) => {
+                let height = self.surface_rect.height;
+                if let Some(drag) = &mut self.tablet.drag
+                    && drag.slide(height, now)
+                {
+                    if matches!(drag, Drag::Slide { out: true, .. }) {
+                        return self.hide(true);
+                    }
+                    self.tablet.drag = None;
                 }
             }
             Msg::Windows(windows) => {
@@ -1790,6 +1960,12 @@ impl App {
                 }),
                 None => Subscription::none(),
             },
+            match self.tablet.drag {
+                Some(Drag::Slide { .. }) => {
+                    window::frames().map(|(_, now)| Message::Tablet(Msg::Slide(now)))
+                }
+                _ => Subscription::none(),
+            },
         ])
     }
 
@@ -1857,6 +2033,13 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .class(theme::Container::Background);
+        if let Some(drag) = &self.tablet.drag {
+            // Moves the board without changing its size. The surface cuts off the rest.
+            return cosmic::iced::widget::pin(board)
+                .overflow(true)
+                .y(drag.offset())
+                .into();
+        }
         let Some(popup) = &self.tablet.popup else {
             return board.into();
         };
@@ -2252,6 +2435,39 @@ mod tests {
         tablet.purpose = Purpose::Normal;
         tablet.app = Some("other".into());
         assert_eq!(tablet.wanted_layout(&choices).id, layouts::NORMAL);
+    }
+
+    #[test]
+    fn a_throw_hides_and_a_change_of_mind_does_not() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let drag = || Drag::Finger {
+            finger: None,
+            from: 100.0,
+            offset: 0.0,
+            speed: 0.0,
+            last: start,
+        };
+        let out = |drag: Drag, ms| matches!(drag.release(300.0, at(ms)), Drag::Slide { out: true, .. });
+        // A flick
+        let mut flick = drag();
+        flick.follow(120.0, at(16));
+        assert!(out(flick, 20));
+        // The same way, but the finger rests before it lifts
+        assert!(!out(flick, 400));
+        // Far down
+        let mut far = drag();
+        far.follow(200.0, at(500));
+        assert!(out(far, 900));
+        // Far down and quickly up again
+        far.follow(180.0, at(516));
+        far.follow(150.0, at(532));
+        assert!(!out(far, 536));
+        // It arrives and never leaves its way
+        let mut slide = flick.release(300.0, at(20));
+        assert!(!slide.slide(300.0, at(20)));
+        assert!((1..40).any(|frame| slide.slide(300.0, at(20 + frame * 16))));
+        assert_eq!(slide.offset(), 300.0);
     }
 
     #[test]
