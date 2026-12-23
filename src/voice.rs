@@ -142,6 +142,12 @@ impl Voice {
         self.joined = false;
     }
 
+    /// Whether a window has the focus, which rules out the lock screen, and its text field asks for
+    /// no secret
+    pub fn is_harmless(&self) -> bool {
+        !self.sensitive && !self.windows.is_empty()
+    }
+
     pub fn look(&self) -> Look {
         match (&self.session, self.notice) {
             (Some(session), _) if session.phase == Phase::Starting => Look::Starting,
@@ -271,8 +277,7 @@ impl App {
 
     /// Show or remove the key after something changed that it depends on
     pub fn refresh_voice(&mut self) -> Task<Message> {
-        let offered =
-            self.voice_enabled() && !self.voice.sensitive && !self.voice.windows.is_empty();
+        let offered = self.voice_enabled() && self.voice.is_harmless();
         self.offer_voice_key(offered);
         if offered {
             Task::none()
@@ -414,7 +419,7 @@ impl App {
                 if text.trim().is_empty() {
                     return self.voice_notice(Notice::NoSpeech);
                 }
-                if self.voice.joined {
+                if self.voice.joined || self.wants_space_after_glide() {
                     text.insert(0, ' ');
                 }
                 if !self.type_text(&text) {
@@ -468,7 +473,9 @@ impl App {
     /// Send text for the compositor to commit to the focused text field, or to type with a
     /// temporary keymap if the application has none. Returns whether that is possible.
     pub fn type_text(&mut self, text: &str) -> bool {
+        let mut context = self.glide_context();
         self.voice.typed();
+        self.glide.typed();
         let (Some((device, ei_text)), Some(conn)) = (&self.ei_text, &self.ei_conn) else {
             return false;
         };
@@ -480,6 +487,8 @@ impl App {
             log::warn!("failed to send text: {err}");
             return false;
         }
+        text.chars().for_each(|c| context.push(c));
+        self.set_glide_context(context);
         true
     }
 }

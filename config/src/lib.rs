@@ -31,6 +31,8 @@ pub struct Config {
     pub terminal_row: bool,
     /// Offer a key for voice typing in the tablet layout, if `tablet-dictate` is installed
     pub voice_typing: bool,
+    /// Type a word in the tablet layout by swiping over its letters
+    pub swipe_typing: bool,
     /// Height of the tablet layout in percent of the normal one, from 70 to 150
     pub keyboard_height: u32,
     /// Show only the rows above the letters, where the layout has some
@@ -72,6 +74,7 @@ impl Default for Config {
             tablet_layout: false,
             terminal_row: false,
             voice_typing: true,
+            swipe_typing: true,
             keyboard_height: 100,
             keys_only: false,
             layout_choices: BTreeMap::new(),

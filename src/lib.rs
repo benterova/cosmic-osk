@@ -41,6 +41,8 @@ use xkbcommon::xkb;
 
 mod ei;
 
+mod glide;
+
 use layout::Layout;
 mod layout;
 
@@ -55,6 +57,8 @@ mod tablet;
 mod voice;
 
 mod windows;
+
+mod words;
 
 fn config_theme(config: &Config) -> theme::Theme {
     match config.app_theme {
@@ -306,6 +310,7 @@ pub struct App {
     dbus: Option<zbus::Connection>,
     tablet: tablet::Tablet,
     voice: voice::Voice,
+    glide: glide::Glide,
     gamepads: HashMap<gilrs::GamepadId, GamepadState>,
     gamepad_shown: bool,
     layer: Layer,
@@ -339,10 +344,11 @@ impl App {
     }
 
     pub fn update_config(&mut self) -> Task<Message> {
-        let mut tasks = Vec::with_capacity(6);
+        let mut tasks = Vec::with_capacity(7);
 
         tasks.push(self.refresh_voice());
         tasks.push(self.refresh_tablet_layout());
+        tasks.push(self.refresh_glide());
 
         if let Some(xkb_keymap) = &self.xkb_keymap {
             //TODO: only run when layout related config changes
@@ -388,6 +394,7 @@ impl App {
 
         self.release_all();
         self.reset_tablet();
+        self.reset_glide();
         let voice_task = self.reset_voice();
         if let Some(surface_id) = self.surface_id.take() {
             Task::batch([voice_task, layer_surface::destroy_layer_surface(surface_id)])
@@ -730,6 +737,7 @@ impl Application for App {
             dbus: None,
             tablet: tablet::Tablet::load(),
             voice: voice::Voice::default(),
+            glide: glide::Glide::default(),
             gamepads: HashMap::new(),
             gamepad_shown: false,
             layer: Layer::Top,

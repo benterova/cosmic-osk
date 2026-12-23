@@ -38,6 +38,7 @@ use xkbcommon::xkb;
 
 use crate::{
     App, Message, fl,
+    glide::{Context, Trace, Trail},
     layout::{KeyCode, KeyKind},
     layouts::{self, Chord, ChordKey, Layout, Layouts, Modifier, Purpose},
     voice,
@@ -207,6 +208,8 @@ pub enum Cap {
     Resize(i32),
     /// Records while it is held
     Voice,
+    /// Takes the place of the last word that was swiped. Without a word the key is not there.
+    Word(String),
     Hide,
 }
 
@@ -289,6 +292,7 @@ impl Key {
             | Cap::StripPage
             | Cap::Layout(_)
             | Cap::Choose(_)
+            | Cap::Word(_)
             | Cap::Resize(_) => String::new(),
         }
     }
@@ -451,6 +455,8 @@ pub enum Msg {
     Repeat(Instant),
     /// The next frame of the keyboard that slides out or back
     Slide(Instant),
+    /// Other words for the one with this number were offered long enough
+    OtherWordsOver(u64),
     Output(WlOutput, Option<Size>),
     /// The windows that have the focus
     Windows(Vec<Window>),
@@ -466,13 +472,15 @@ enum Gesture {
     Repeat,
     /// The finger moves the cursor and was here at its last step
     Cursor(Point),
+    /// The finger goes over the letters of a word
+    Glide,
 }
 
 /// A finger that is down on a key
 #[derive(Debug)]
-struct Press {
+pub struct Press {
     finger: Option<Finger>,
-    key: Key,
+    pub key: Key,
     rect: Rectangle,
     since: Instant,
     /// When the finger came down, also if it went on to another key
@@ -485,6 +493,8 @@ struct Press {
     undo: Option<Latch>,
     /// Keys held down while the finger is down
     held: Vec<KeyCode>,
+    /// Where the finger went, if it can swipe a word
+    trace: Option<Trace>,
 }
 
 impl Press {
@@ -507,13 +517,18 @@ impl Press {
 
     /// Whether a finger at `point` throws the keyboard away
     fn is_thrown(&self, point: Point, now: Instant) -> bool {
-        let moved = point - self.start;
         self.strip.is_none()
             && self.gesture == Gesture::None
             && self.held.is_empty()
             && self.key.cap != Cap::Voice
             && !self.key.cap.is_arrow()
-            && moved.y >= SWIPE
+            && self.is_falling(point, now)
+    }
+
+    /// Whether a finger went down to `point` so fast that it does not look for a key
+    fn is_falling(&self, point: Point, now: Instant) -> bool {
+        let moved = point - self.start;
+        moved.y >= SWIPE
             && moved.y > 1.5 * moved.x.abs()
             && now.saturating_duration_since(self.began) <= THROW
     }
@@ -522,8 +537,8 @@ impl Press {
     fn types_on_release(&self) -> bool {
         match self.key.cap {
             // A finger that moved the cursor on the space bar types no space
-            Cap::Char { .. } | Cap::Tap(_) | Cap::Chord(_) | Cap::Text(_) => {
-                self.gesture == Gesture::None
+            Cap::Char { .. } | Cap::Tap(_) | Cap::Chord(_) | Cap::Text(_) | Cap::Word(_) => {
+                matches!(self.gesture, Gesture::None | Gesture::Glide)
             }
             Cap::Hold(_) => self.is_deferred() && self.gesture == Gesture::None,
             _ => false,
@@ -732,7 +747,7 @@ fn place(rows: Vec<Vec<Key>>, area: Rectangle) -> Vec<Vec<(Key, Rectangle)>> {
         .collect()
 }
 
-fn distance(rect: &Rectangle, point: Point) -> f32 {
+pub fn distance(rect: &Rectangle, point: Point) -> f32 {
     let dx = (rect.x - point.x).max(point.x - rect.x - rect.width);
     let dy = (rect.y - point.y).max(point.y - rect.y - rect.height);
     dx.max(0.0).hypot(dy.max(0.0))
@@ -944,7 +959,8 @@ impl Tablet {
 impl App {
     /// Follow a changed configuration or display. Returns whether the surface height changed.
     pub fn update_tablet_height(&mut self) -> bool {
-        let strips = self.tablet_strips().len();
+        // The row with other words is as high as a row above the letters
+        let strips = self.tablet_strips().len() + usize::from(self.glide.has_row());
         let rows = if self.tablet_keys_only() {
             0
         } else {
@@ -1027,16 +1043,39 @@ impl App {
             .clamp(*HEIGHTS.start(), *HEIGHTS.end())
     }
 
-    /// Rows of keys with their places. The rows above the letters come first.
+    /// Whether the row with other words is shown. The surface has to grow for it first.
+    fn tablet_shows_words(&self) -> bool {
+        self.glide.has_row() && self.size.height >= self.surface_rect.height
+    }
+
+    /// Height above the keys that is not used until the surface has shrunk
+    fn tablet_excess(&self) -> f32 {
+        (self.size.height - self.surface_rect.height).max(0.0)
+    }
+
+    /// Rows of keys with their places. The one with other words comes first, then the rows above
+    /// the letters.
     fn tablet_board(&self) -> Vec<Vec<(Key, Rectangle)>> {
+        let excess = self.tablet_excess();
         let mut area = Rectangle {
             x: PADDING,
-            y: PADDING,
+            y: PADDING + excess,
             width: self.size.width - 2.0 * PADDING,
             // The surface may still have its old height after a resize was requested
-            height: self.size.height - 2.0 * PADDING,
+            height: self.size.height - 2.0 * PADDING - excess,
         };
         let mut placed = Vec::with_capacity(6);
+        if self.tablet_shows_words() {
+            let words = self.glide.others().into_iter();
+            let row = words.map(|word| Key::new(Cap::Word(word), 1.0)).collect();
+            let place_for_it = Rectangle {
+                height: MIN_KEY_HEIGHT,
+                ..area
+            };
+            placed.extend(place(vec![row], place_for_it));
+            area.y += MIN_KEY_HEIGHT;
+            area.height -= MIN_KEY_HEIGHT;
+        }
         for strip in self.tablet_strips() {
             let place_for_it = Rectangle {
                 height: MIN_KEY_HEIGHT,
@@ -1063,11 +1102,12 @@ impl App {
     /// The key nearest to a point and, if it is above the letters, the index of its row
     fn tablet_key_at(&self, point: Point) -> Option<(Key, Rectangle, Option<usize>)> {
         let strips = self.tablet_strips().len();
+        let words = usize::from(self.tablet_shows_words());
         self.tablet_board()
             .into_iter()
             .enumerate()
             .flat_map(|(index, row)| {
-                let strip = (index < strips).then_some(index);
+                let strip = index.checked_sub(words).filter(|index| *index < strips);
                 row.into_iter().map(move |(key, rect)| (key, rect, strip))
             })
             .min_by(|(_, a, _), (_, b, _)| distance(a, point).total_cmp(&distance(b, point)))
@@ -1112,7 +1152,8 @@ impl App {
         self.tablet.purpose = purpose;
         self.tablet.purpose_since = Some(Instant::now());
         self.tablet.visiting = None;
-        self.refresh_tablet_layout()
+        let layout = self.refresh_tablet_layout();
+        Task::batch([layout, self.glide_focus_moved()])
     }
 
     fn tablet_windows_changed(&mut self, windows: &[Window]) -> Task<Message> {
@@ -1122,7 +1163,8 @@ impl App {
             .first()
             .map(|window| window.app_id.clone())
             .filter(|app| !app.is_empty());
-        if last != self.tablet.windows {
+        let moved = last != self.tablet.windows;
+        if moved {
             self.tablet.visiting = None;
         }
         // Nothing tells that the text field of the last window lost the focus. Without a last
@@ -1136,7 +1178,11 @@ impl App {
         {
             self.tablet.purpose = Purpose::Normal;
         }
-        self.refresh_tablet_layout()
+        let layout = self.refresh_tablet_layout();
+        if moved {
+            return Task::batch([layout, self.glide_focus_moved()]);
+        }
+        layout
     }
 
     /// The layouts, the size and other things that can be changed at any time
@@ -1213,6 +1259,72 @@ impl App {
         self.resize_tablet()
     }
 
+    pub fn tablet_purpose(&self) -> Purpose {
+        self.tablet.purpose
+    }
+
+    /// The layout in use, and the one for the text field if another was chosen by hand
+    pub fn tablet_layout_ids(&self) -> [String; 2] {
+        let layouts = &self.tablet.layouts;
+        let chosen = layouts.choose(self.tablet.app.as_deref(), self.tablet.purpose);
+        [self.tablet.layout.id.clone(), chosen.to_string()]
+    }
+
+    /// Name of the active xkb layout
+    pub fn group_name(&self) -> Option<&str> {
+        let group = self.tablet.groups.get(self.group as usize)?;
+        Some(&group.name)
+    }
+
+    /// Whether shift applies to the next letter, or to all of them
+    pub fn tablet_shift_case(&self) -> Option<bool> {
+        match self.tablet.shift() {
+            LatchState::Off => None,
+            LatchState::Once => Some(false),
+            LatchState::Locked => Some(true),
+        }
+    }
+
+    pub fn tablet_touched(&self) -> bool {
+        !self.tablet.presses.is_empty()
+    }
+
+    /// The keyboard slides out
+    pub fn throw_tablet(&mut self) -> Task<Message> {
+        self.tablet.popup = None;
+        self.tablet.drag = Some(Drag::Slide {
+            offset: 0.0,
+            out: true,
+            last: None,
+        });
+        Task::none()
+    }
+
+    /// The path of a finger that came down on a letter, if words can be swiped now
+    fn begin_trace(&self, key: &Key, origin: Rectangle, point: Point) -> Option<Trace> {
+        let letter = |key: &Key| match key.cap {
+            Cap::Char { base, .. } if base.is_alphabetic() => Some(base),
+            _ => None,
+        };
+        let modified = [Modifier::Ctrl, Modifier::Alt, Modifier::Super]
+            .into_iter()
+            .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
+        // A finger may hold shift meanwhile
+        let alone = (self.tablet.presses.iter()).all(|press| press.key.cap == Cap::Shift);
+        letter(key)?;
+        if self.tablet.page != Page::Letters || modified || !alone || !self.glide_offered() {
+            return None;
+        }
+        let letters: Vec<(char, Rectangle)> = self
+            .tablet_board()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, rect)| Some((letter(&key)?, rect)))
+            .collect();
+        let height = self.size.height;
+        Some(Trace::new(point, Instant::now(), origin, &letters, height))
+    }
+
     /// Whether letters come out in upper case, including a caps lock on a physical keyboard
     fn tablet_upper(&self) -> bool {
         let caps = self.xkb_state.as_ref().is_some_and(|state| {
@@ -1264,6 +1376,7 @@ impl App {
     fn tablet_keys(&mut self, keycodes: impl Iterator<Item = KeyCode>, pressed: bool) {
         if pressed {
             self.voice.typed();
+            self.glide.typed();
         }
         let (Some((device, keyboard)), Some(conn)) = (&self.ei_keyboard, &self.ei_conn) else {
             return;
@@ -1305,7 +1418,7 @@ impl App {
         keys
     }
 
-    fn use_tablet_shift(&mut self) {
+    pub fn use_tablet_shift(&mut self) {
         self.tablet.use_latch(Modifier::Shift);
     }
 
@@ -1322,6 +1435,11 @@ impl App {
     fn tablet_stroke(&self, c: char) -> Option<Stroke> {
         let group = self.tablet.groups.get(self.group as usize)?;
         group.strokes.get(&c).cloned()
+    }
+
+    pub fn has_tablet_stroke(&self, c: char) -> bool {
+        let group = self.tablet.groups.get(self.group as usize);
+        group.is_some_and(|group| group.strokes.contains_key(&c))
     }
 
     fn press_tablet_chord(&mut self, chord: &Chord) {
@@ -1379,8 +1497,10 @@ impl App {
         }
     }
 
-    fn type_tablet_char(&mut self, c: char) {
+    pub fn type_tablet_char(&mut self, c: char) {
+        let mut context = self.glide_context();
         let mut keys = self.take_tablet_mods();
+        let plain = keys.is_empty();
         if let Some(stroke) = self.tablet_stroke(c) {
             for keycode in stroke.mods.into_iter().chain([stroke.keycode]) {
                 if !keys.contains(&keycode) {
@@ -1391,6 +1511,10 @@ impl App {
             self.tablet_keys(keys.into_iter().rev(), false);
         } else if !self.type_text(c.encode_utf8(&mut [0; 4])) {
             log::warn!("no way to type {c:?}");
+        }
+        if plain {
+            context.push(c);
+            self.set_glide_context(context);
         }
     }
 
@@ -1403,10 +1527,42 @@ impl App {
         keys
     }
 
+    /// Backspace takes back a whole word that was just swiped. Returns the keys to release.
+    fn press_tablet_backspace(&mut self) -> Vec<KeyCode> {
+        let mut context = self.glide_context();
+        let modified = Modifier::ALL
+            .into_iter()
+            .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
+        if modified {
+            return self.press_tablet_key("BKSP");
+        }
+        if let Some((count, before)) = self.take_glided() {
+            // The last one stays pressed, so that holding the key goes on with the text before
+            for _ in 1..count {
+                self.repeat_tablet_key("BKSP");
+            }
+            context = before;
+        } else {
+            context.pop();
+        }
+        let keys = self.press_tablet_key("BKSP");
+        self.set_glide_context(context);
+        keys
+    }
+
     /// What a key does when the finger lifts
-    fn finish_tablet_press(&mut self, press: Press) -> Task<Message> {
+    fn finish_tablet_press(&mut self, mut press: Press) -> Task<Message> {
         let pending = press.types_on_release();
-        self.tablet_keys(press.held.into_iter(), false);
+        self.tablet_keys(std::mem::take(&mut press.held).into_iter(), false);
+        if press.gesture == Gesture::Glide
+            && let Some(trace) = press.trace.take()
+        {
+            return self.finish_glide(&press, &trace);
+        }
+        // The application may have repeated it, so what is before the cursor is not known
+        if press.key.cap == Cap::Hold("BKSP") && press.began.elapsed() > LONG_PRESS {
+            self.set_glide_context(Context::default());
+        }
         if let Some(modifier) = press.key.cap.modifier() {
             self.tablet.latches[modifier as usize].release();
             return Task::none();
@@ -1429,16 +1585,29 @@ impl App {
     }
 
     /// Do what a key stands for
-    fn run_tablet_key(&mut self, key: &Key) -> Task<Message> {
+    pub fn run_tablet_key(&mut self, key: &Key) -> Task<Message> {
         match &key.cap {
             Cap::Char { .. } => {
                 if let Some(c) = self.tablet_char(key) {
+                    let modified = [Modifier::Ctrl, Modifier::Alt, Modifier::Super]
+                        .into_iter()
+                        .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
+                    // The next word after one that was swiped
+                    if c.is_alphanumeric() && !modified && self.wants_space_after_glide() {
+                        self.type_tablet_char(' ');
+                    }
                     self.type_tablet_char(c);
                     self.use_tablet_shift();
                 }
             }
             Cap::Tap(name) | Cap::Hold(name) => {
+                let mut context = self.glide_context();
                 let keys = self.press_tablet_key(name);
+                // Without modifiers it is a single key
+                if key.cap.is_space() && keys.len() == 1 {
+                    context.push(' ');
+                    self.set_glide_context(context);
+                }
                 self.tablet_keys(keys.into_iter(), false);
             }
             Cap::Chord(chords) => {
@@ -1496,6 +1665,7 @@ impl App {
                     });
                 }
             }
+            Cap::Word(word) => return self.choose_glided(word),
             Cap::Hide => return self.hide(true),
             // They need the finger that is on them
             Cap::Voice | Cap::Layouts | Cap::StripPage => {}
@@ -1575,7 +1745,7 @@ impl App {
     }
 
     /// Press an arrow or another repeating key once more, with the modifiers that are held
-    fn repeat_tablet_key(&mut self, name: &str) {
+    pub fn repeat_tablet_key(&mut self, name: &str) {
         let keycode = self.keycode(name);
         self.tablet_keys(keycode.into_iter(), true);
         self.tablet_keys(keycode.into_iter(), false);
@@ -1590,7 +1760,7 @@ impl App {
             let distance = if space { SPACE_STEP } else { CURSOR_STEP };
             let mut last = match press.gesture {
                 Gesture::Cursor(last) => last,
-                Gesture::Repeat => return Some(Task::none()),
+                Gesture::Repeat | Gesture::Glide => return Some(Task::none()),
                 Gesture::None if !press.begins_cursor(moved, Instant::now()) => {
                     return Some(Task::none());
                 }
@@ -1638,6 +1808,43 @@ impl App {
         } else {
             Task::none()
         })
+    }
+
+    /// A finger that came down on a letter moves. Returns whether it is not a tap any more.
+    fn tablet_trace(&mut self, index: usize, point: Point) -> bool {
+        let now = Instant::now();
+        let press = &mut self.tablet.presses[index];
+        let falling = press.is_falling(point, now);
+        let Some(trace) = &mut press.trace else {
+            return false;
+        };
+        trace.push(point, now, falling);
+        if trace.is_thrown() {
+            self.drag_tablet(index, point, now);
+            return true;
+        }
+        if press.gesture == Gesture::None && trace.is_begun() {
+            press.gesture = Gesture::Glide;
+            self.load_words();
+        }
+        self.tablet.presses[index].gesture == Gesture::Glide
+    }
+
+    /// The keyboard goes down with a finger
+    fn drag_tablet(&mut self, index: usize, point: Point, now: Instant) {
+        let press = self.tablet.presses.remove(index);
+        if let Some((modifier, latch)) = press.key.cap.modifier().zip(press.undo) {
+            self.tablet.latches[modifier as usize] = latch;
+        }
+        self.tablet.popup = None;
+        let time = now.saturating_duration_since(press.began).as_secs_f32();
+        self.tablet.drag = Some(Drag::Finger {
+            finger: press.finger,
+            from: point.y,
+            offset: 0.0,
+            speed: (point.y - press.start.y) / time.max(0.01),
+            last: now,
+        });
     }
 
     fn tablet_touch(&mut self, touch: Touch) -> Task<Message> {
@@ -1688,7 +1895,9 @@ impl App {
                 let Some((key, rect, strip)) = self.tablet_key_at(point) else {
                     return Task::batch(tasks);
                 };
-                log::debug!("touch at {point:?} on {:?} for {:?}", self.size, key.cap);
+                if !matches!(key.cap, Cap::Word(_)) {
+                    log::debug!("touch at {point:?} on {:?} for {:?}", self.size, key.cap);
+                }
                 let since = Instant::now();
                 let mut press = Press {
                     finger,
@@ -1701,8 +1910,16 @@ impl App {
                     gesture: Gesture::None,
                     undo: None,
                     held: Vec::new(),
+                    trace: None,
+                };
+                press.trace = match strip {
+                    None => self.begin_trace(&press.key, rect, point),
+                    Some(_) => None,
                 };
                 match &press.key.cap {
+                    Cap::Hold("BKSP") if !press.is_deferred() => {
+                        press.held = self.press_tablet_backspace();
+                    }
                     Cap::Hold(name) if !press.is_deferred() => {
                         press.held = self.press_tablet_key(name);
                     }
@@ -1729,23 +1946,20 @@ impl App {
                     }
                     return Task::none();
                 }
-                if let [press] = &self.tablet.presses[..]
+                if let Some(index) = self
+                    .tablet
+                    .presses
+                    .iter()
+                    .position(|press| press.finger == finger && press.trace.is_some())
+                {
+                    if self.tablet_trace(index, point) {
+                        return Task::none();
+                    }
+                } else if let [press] = &self.tablet.presses[..]
                     && press.finger == finger
                     && press.is_thrown(point, now)
                 {
-                    let press = self.tablet.presses.remove(0);
-                    if let Some((modifier, latch)) = press.key.cap.modifier().zip(press.undo) {
-                        self.tablet.latches[modifier as usize] = latch;
-                    }
-                    self.tablet.popup = None;
-                    let time = now.saturating_duration_since(press.began).as_secs_f32();
-                    self.tablet.drag = Some(Drag::Finger {
-                        finger,
-                        from: point.y,
-                        offset: 0.0,
-                        speed: (point.y - press.start.y) / time.max(0.01),
-                        last: now,
-                    });
+                    self.drag_tablet(0, point, now);
                     return Task::none();
                 }
                 if let Some(popup) = &mut self.tablet.popup
@@ -1866,7 +2080,10 @@ impl App {
                             press.gesture = Gesture::Repeat;
                             self.repeat_tablet_key(name);
                         }
-                    } else if press.gesture == Gesture::None {
+                    } else if press.gesture == Gesture::None
+                        // A slow start of a word is no long press
+                        && !press.trace.as_ref().is_some_and(Trace::is_moving)
+                    {
                         let press = self.tablet.presses.remove(index);
                         self.open_tablet_popup(&press.key, press.rect, Some(press.finger));
                     }
@@ -1894,10 +2111,13 @@ impl App {
                     self.tablet.drag = None;
                 }
             }
+            Msg::OtherWordsOver(id) => return self.glide_row_over(id),
             Msg::Windows(windows) => {
                 let task = self.tablet_windows_changed(&windows);
                 let ids = windows.into_iter().map(|window| window.id).collect();
-                return Task::batch([task, self.update_voice(voice::Msg::Windows(ids))]);
+                let voice = self.update_voice(voice::Msg::Windows(ids));
+                // Without a window, as on the lock screen, words are not offered
+                return Task::batch([task, voice, self.refresh_glide()]);
             }
             Msg::Layouts(layouts) => {
                 self.tablet.layouts = *layouts;
@@ -2039,7 +2259,11 @@ impl App {
     }
 
     pub fn tablet_view(&self) -> Element<'_, Message> {
-        let mut grid = widget::column::with_capacity(6);
+        let mut grid = widget::column::with_capacity(7);
+        let excess = self.tablet_excess();
+        if excess > 0.0 {
+            grid = grid.push(widget::space().height(Length::Fixed(excess)));
+        }
         for row in self.tablet_board() {
             let mut r = widget::row::with_capacity(row.len() + 1);
             if let Some((_, first)) = row.first() {
@@ -2067,6 +2291,16 @@ impl App {
                 .overflow(true)
                 .y(drag.offset())
                 .into();
+        }
+        if let Some(trace) = self
+            .tablet
+            .presses
+            .iter()
+            .filter(|press| press.gesture == Gesture::Glide)
+            .find_map(|press| press.trace.as_ref())
+        {
+            let shift = self.size.height - trace.height;
+            return stack![board, Trail::new(trace, shift)].into();
         }
         let Some(popup) = &self.tablet.popup else {
             return board.into();
@@ -2115,11 +2349,14 @@ impl App {
     }
 
     fn tablet_key_view(&self, key: &Key) -> Element<'_, Message> {
+        if matches!(&key.cap, Cap::Word(word) if word.is_empty()) {
+            return widget::space().into();
+        }
         let pressed = self
             .tablet
             .presses
             .iter()
-            .any(|press| press.key.cap == key.cap)
+            .any(|press| press.key.cap == key.cap && press.gesture != Gesture::Glide)
             || self
                 .tablet
                 .popup
@@ -2244,6 +2481,7 @@ impl App {
             Cap::Layouts => icon(include_bytes!("../res/keyboard-layouts.svg"), 24),
             Cap::KeysOnly => icon(include_bytes!("../res/keyboard-letters.svg"), 24),
             Cap::Resize(step) => label(if step < 0 { "−" } else { "+" }),
+            Cap::Word(ref word) => label(word.clone()),
             Cap::Chord(_) | Cap::Choose(_) | Cap::StripPage => label(""),
             Cap::Shift => icon(include_bytes!("../res/keycap-shift.svg"), 24),
             Cap::Page(Page::Letters) => label(fl!("letters-page")),
@@ -2291,7 +2529,11 @@ impl Look {
                 Look::Popup => (component.pressed, component.on),
             };
             // Icons ignore transparency
-            let text = if faded { component.base.mix(text, 0.2) } else { text };
+            let text = if faded {
+                component.base.mix(text, 0.2)
+            } else {
+                text
+            };
             container_style::Style {
                 icon_color: Some(text.into()),
                 text_color: Some(text.into()),
@@ -2529,6 +2771,7 @@ mod tests {
             gesture: Gesture::None,
             undo: None,
             held: Vec::new(),
+            trace: None,
         };
         let space = press(Cap::Tap("SPCE"));
         let (soon, later) = (began + SPACE_REST / 2, began + SPACE_REST);
