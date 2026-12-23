@@ -36,6 +36,7 @@ use xkbcommon::xkb;
 use crate::{
     App, Message, fl,
     layout::{KeyCode, KeyKind},
+    voice,
 };
 
 /// Smallest height of a key, including the gap to the next one
@@ -48,6 +49,8 @@ const PADDING: f32 = 5.0;
 const GAP: f32 = 3.0;
 /// How far a finger may leave a key before the touch moves to the next key
 const SLOP: f32 = 12.0;
+/// The same for the voice key, where a finger rests for long and leaving it cancels
+const VOICE_SLOP: f32 = 24.0;
 const LONG_PRESS: Duration = Duration::from_millis(350);
 const DOUBLE_TAP: Duration = Duration::from_millis(400);
 
@@ -129,6 +132,8 @@ enum Cap {
     Page(Page),
     NextLayout,
     TerminalRow,
+    /// Records while it is held
+    Voice,
     Hide,
 }
 
@@ -354,6 +359,7 @@ pub struct Tablet {
     popup: Option<Popup>,
     pointer: Point,
     outputs: HashMap<WlOutput, Size>,
+    voice_key: bool,
 }
 
 /// Height of the keyboard on a display
@@ -471,6 +477,9 @@ impl Tablet {
             Page::Letters => {}
             _ => left.push(Key::new(Cap::TerminalRow, 1.0)),
         }
+        if self.voice_key {
+            left.push(Key::new(Cap::Voice, 1.0));
+        }
         let right = [
             Key::char('.'),
             Key::new(Cap::Tap("RTRN"), 1.5),
@@ -521,6 +530,29 @@ impl App {
     /// Release everything when the keyboard is hidden
     pub fn reset_tablet(&mut self) {
         self.tablet.reset();
+    }
+
+    pub fn offer_voice_key(&mut self, offered: bool) {
+        self.tablet.voice_key = offered;
+        if !offered {
+            self.release_voice_key();
+        }
+    }
+
+    /// Forget the finger on the voice key
+    pub fn release_voice_key(&mut self) {
+        self.tablet
+            .presses
+            .retain(|press| press.key.cap != Cap::Voice);
+    }
+
+    /// The finger that is down on the key for voice typing
+    pub fn held_voice_key(&self) -> Option<Option<Finger>> {
+        self.tablet
+            .presses
+            .iter()
+            .find(|press| press.key.cap == Cap::Voice)
+            .map(|press| press.finger)
     }
 
     fn tablet_board(&self) -> Vec<Vec<(Key, Rectangle)>> {
@@ -595,6 +627,9 @@ impl App {
 
     /// Press or release keys, each in a frame of its own so that their order is kept
     fn tablet_keys(&mut self, keycodes: impl Iterator<Item = KeyCode>, pressed: bool) {
+        if pressed {
+            self.voice.typed();
+        }
         let (Some((device, keyboard)), Some(conn)) = (&self.ei_keyboard, &self.ei_conn) else {
             return;
         };
@@ -662,13 +697,7 @@ impl App {
             }
             self.tablet_keys(keys.iter().copied(), true);
             self.tablet_keys(keys.into_iter().rev(), false);
-        } else if let (Some((device, text)), Some(conn)) = (&self.ei_text, &self.ei_conn) {
-            text.utf8(c.encode_utf8(&mut [0; 4]));
-            device.frame(conn.serial(), 1);
-            if let Err(err) = conn.flush() {
-                log::warn!("failed to send text: {err}");
-            }
-        } else {
+        } else if !self.type_text(c.encode_utf8(&mut [0; 4])) {
             log::warn!("no way to type {c:?}");
         }
     }
@@ -742,6 +771,7 @@ impl App {
                     });
                 }
             }
+            Cap::Voice => return self.release_voice(press.finger, press.since),
             Cap::Hide => return self.hide(true),
             Cap::Hold(_) | Cap::Ctrl | Cap::Alt => {}
         }
@@ -806,21 +836,26 @@ impl App {
         match touch {
             Touch::Down(finger, point) => {
                 let point = point.unwrap_or(self.tablet.pointer);
+                // The end of the last touch can get lost when the compositor cancels it
+                let mut tasks = Vec::new();
+                if self.held_voice_key() == Some(finger) {
+                    tasks.push(self.abort_voice(finger));
+                    self.release_voice_key();
+                }
                 // While a finger is on the keyboard, others beside it are reported here as well
                 if point.y < 0.0 {
-                    return Task::none();
+                    return Task::batch(tasks);
                 }
                 if let Some(popup) = &self.tablet.popup {
                     let option = popup.option_at(point);
                     if let Some(option) = option {
                         self.choose_tablet_option(option);
-                        return Task::none();
+                        return Task::batch(tasks);
                     }
                     self.tablet.popup = None;
                 }
 
                 // The next finger comes down before the last one lifts: keep the order
-                let mut tasks = Vec::new();
                 while let Some(index) = self
                     .tablet
                     .presses
@@ -854,6 +889,7 @@ impl App {
                     }
                     Cap::Ctrl => self.tablet.ctrl = !self.tablet.ctrl,
                     Cap::Alt => self.tablet.alt = !self.tablet.alt,
+                    Cap::Voice => tasks.push(self.press_voice(finger)),
                     _ => {}
                 }
                 self.tablet.presses.push(Press {
@@ -874,6 +910,14 @@ impl App {
                 {
                     popup.selected = popup.option_at(point);
                     return Task::none();
+                }
+                if let Some(index) = self.tablet.presses.iter().position(|press| {
+                    press.finger == finger
+                        && press.key.cap == Cap::Voice
+                        && distance(&press.rect, point) > VOICE_SLOP
+                }) {
+                    self.tablet.presses.remove(index);
+                    return self.abort_voice(finger);
                 }
                 // A character key gives the touch to the key that the finger slides to
                 let Some(index) = self.tablet.presses.iter().position(|press| {
@@ -924,6 +968,9 @@ impl App {
                 {
                     let press = self.tablet.presses.remove(index);
                     self.tablet_keys(press.held.into_iter(), false);
+                    if press.key.cap == Cap::Voice {
+                        return self.abort_voice(finger);
+                    }
                 }
             }
         }
@@ -1091,6 +1138,13 @@ impl App {
                 .is_some_and(|popup| popup.key == key.cap);
         let tablet = &self.tablet;
         let look = match key.cap {
+            Cap::Voice => match self.voice.look() {
+                voice::Look::Listening => Look::Accent,
+                voice::Look::Starting | voice::Look::Transcribing => Look::Selected,
+                // Starts when the last recording has ended
+                voice::Look::Idle if pressed => Look::Selected,
+                voice::Look::Idle | voice::Look::Failed => Look::Special,
+            },
             _ if pressed => Look::Accent,
             Cap::Shift if tablet.shift == Shift::Locked => Look::Accent,
             Cap::Shift if tablet.shift == Shift::Once => Look::Selected,
@@ -1112,7 +1166,12 @@ impl App {
                 .wrapping(cosmic::iced::core::text::Wrapping::None)
                 .into()
         }
+        let voice_label = match key.cap {
+            Cap::Tap("SPCE") => self.voice.label(),
+            _ => None,
+        };
         let content = match key.cap {
+            _ if voice_label.is_some() => label(voice_label.unwrap_or_default()),
             Cap::Char { .. } => {
                 let c = self.tablet_char(key).unwrap_or_default();
                 widget::text(c.to_string()).size(26).into()
@@ -1140,6 +1199,16 @@ impl App {
             Cap::Page(Page::MoreSymbols) => label("=\\<"),
             Cap::NextLayout => icon(include_bytes!("../res/keyboard-next-layout.svg"), 24),
             Cap::TerminalRow => label("Ctrl…"),
+            Cap::Voice => match self.voice.look() {
+                voice::Look::Idle | voice::Look::Starting => {
+                    icon(include_bytes!("../res/voice-idle.svg"), 24)
+                }
+                voice::Look::Listening => icon(include_bytes!("../res/voice-listening.svg"), 24),
+                voice::Look::Transcribing => {
+                    icon(include_bytes!("../res/voice-transcribing.svg"), 24)
+                }
+                voice::Look::Failed => icon(include_bytes!("../res/voice-failed.svg"), 24),
+            },
             Cap::Hide => icon(include_bytes!("../res/keyboard-hide.svg"), 24),
         };
 
@@ -1282,8 +1351,12 @@ mod tests {
                 groups: vec![group(layout, "")],
                 ..Default::default()
             };
-            for page in [Page::Letters, Page::Symbols, Page::MoreSymbols] {
+            for (page, voice_key) in [Page::Letters, Page::Symbols, Page::MoreSymbols]
+                .into_iter()
+                .flat_map(|page| [(page, false), (page, true)])
+            {
                 tablet.page = page;
+                tablet.voice_key = voice_key;
                 let rows = tablet.rows(0).into_iter().map(|row| (row, 78.0)).collect();
                 for row in place(rows, width) {
                     for (key, rect) in &row {

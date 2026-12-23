@@ -17,7 +17,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
 
-use crate::Message;
+use crate::{Message, voice::is_sensitive};
 
 const DEVICE_TYPE_KEYBOARD: u32 = 1;
 const DEVICE_TYPE_POINTER: u32 = 2;
@@ -95,8 +95,7 @@ async fn open_connection(
         {
             match proxy.receive_activated().await {
                 Ok(stream) => select_all.push(Box::new(stream.map(|x| {
-                    // TODO: use content hint and purpose
-                    let (_content_hint, _content_purpose) = match x.args() {
+                    let (content_hint, content_purpose) = match x.args() {
                         Ok(args) => (
                             match ContentHint::from_bits(args.content_hint) {
                                 Some(some) => some,
@@ -105,7 +104,7 @@ async fn open_connection(
                                         "failed to parse activated content hint {:#x}",
                                         args.content_hint
                                     );
-                                    ContentHint::None
+                                    ContentHint::from_bits_truncate(args.content_hint)
                                 }
                             },
                             match ContentPurpose::try_from(args.content_purpose) {
@@ -125,7 +124,10 @@ async fn open_connection(
                             (ContentHint::None, ContentPurpose::Normal)
                         }
                     };
-                    action::app(Message::ImActive { active: true })
+                    action::app(Message::ImActive {
+                        active: true,
+                        sensitive: is_sensitive(content_hint, content_purpose),
+                    })
                 }))),
                 Err(err) => {
                     log::warn!(
@@ -137,9 +139,12 @@ async fn open_connection(
 
             match proxy.receive_deactivated().await {
                 Ok(stream) => {
-                    select_all.push(Box::new(
-                        stream.map(|_| action::app(Message::ImActive { active: false })),
-                    ));
+                    select_all.push(Box::new(stream.map(|_| {
+                        action::app(Message::ImActive {
+                            active: false,
+                            sensitive: false,
+                        })
+                    })));
                 }
                 Err(err) => {
                     log::warn!(

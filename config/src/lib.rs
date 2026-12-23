@@ -28,6 +28,8 @@ pub struct Config {
     pub tablet_layout: bool,
     /// Show Esc, Tab, Ctrl, Alt and the arrow keys above the tablet layout
     pub terminal_row: bool,
+    /// Offer a key for voice typing in the tablet layout, if `tablet-dictate` is installed
+    pub voice_typing: bool,
 }
 
 impl Config {
@@ -62,6 +64,7 @@ impl Default for Config {
             numpad: false,
             tablet_layout: false,
             terminal_row: false,
+            voice_typing: true,
         }
     }
 }

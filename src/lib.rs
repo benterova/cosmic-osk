@@ -50,6 +50,10 @@ mod menu;
 
 mod tablet;
 
+mod voice;
+
+mod windows;
+
 fn config_theme(config: &Config) -> theme::Theme {
     match config.app_theme {
         AppTheme::Dark => {
@@ -229,6 +233,8 @@ pub enum Message {
     Hide,
     ImActive {
         active: bool,
+        /// The text field asks for a secret
+        sensitive: bool,
     },
     ImActiveTimeout {
         active: bool,
@@ -245,6 +251,7 @@ pub enum Message {
     SetNumpad(bool),
     Size(Size),
     Tablet(tablet::Msg),
+    Voice(voice::Msg),
     Ei(ei::Msg),
     Gilrs(gilrs::Event),
 }
@@ -294,6 +301,7 @@ pub struct App {
     ei_text: Option<(reis::ei::Device, reis::ei::Text)>,
     dbus: Option<zbus::Connection>,
     tablet: tablet::Tablet,
+    voice: voice::Voice,
     gamepads: HashMap<gilrs::GamepadId, GamepadState>,
     gamepad_shown: bool,
     layer: Layer,
@@ -327,7 +335,9 @@ impl App {
     }
 
     pub fn update_config(&mut self) -> Task<Message> {
-        let mut tasks = Vec::with_capacity(4);
+        let mut tasks = Vec::with_capacity(5);
+
+        tasks.push(self.refresh_voice());
 
         if let Some(xkb_keymap) = &self.xkb_keymap {
             //TODO: only run when layout related config changes
@@ -373,10 +383,11 @@ impl App {
 
         self.release_all();
         self.reset_tablet();
+        let voice_task = self.reset_voice();
         if let Some(surface_id) = self.surface_id.take() {
-            layer_surface::destroy_layer_surface(surface_id)
+            Task::batch([voice_task, layer_surface::destroy_layer_surface(surface_id)])
         } else {
-            Task::none()
+            voice_task
         }
     }
 
@@ -437,6 +448,9 @@ impl App {
 
         self.show_reason = reason;
         self.tablet_shown = self.config.tablet_layout;
+        if self.config.tablet_layout && self.config.voice_typing {
+            self.find_voice_program();
+        }
 
         self.update_surface_rect();
 
@@ -710,6 +724,7 @@ impl Application for App {
             ei_text: None,
             dbus: None,
             tablet: tablet::Tablet::default(),
+            voice: voice::Voice::default(),
             gamepads: HashMap::new(),
             gamepad_shown: false,
             layer: Layer::Top,
@@ -894,8 +909,9 @@ impl Application for App {
             Message::Hide => {
                 return self.hide(true);
             }
-            Message::ImActive { active } => {
-                log::info!("im active: {}", active);
+            Message::ImActive { active, sensitive } => {
+                log::info!("im active: {}, sensitive: {}", active, sensitive);
+                let voice_task = self.voice_field_changed(sensitive);
 
                 if self.config.ime_activation && self.surface_id.is_some() != active {
                     //TODO: ideal timeout time?
@@ -906,6 +922,7 @@ impl Application for App {
                 } else {
                     self.ime_timeout = None;
                 }
+                return voice_task;
             }
             Message::ImActiveTimeout { active } => {
                 log::info!("im active timeout: {}", active);
@@ -1030,6 +1047,9 @@ impl Application for App {
             }
             Message::Tablet(msg) => {
                 return self.update_tablet(msg);
+            }
+            Message::Voice(msg) => {
+                return self.update_voice(msg);
             }
             Message::Ei(evt) => {
                 match evt {
@@ -1691,6 +1711,7 @@ impl Application for App {
         Subscription::batch([
             input,
             Self::output_subscription(),
+            self.voice_subscription(),
             Config::subscription().map(|update| {
                 if !update.errors.is_empty() {
                     log::warn!("config errors: {:?}", update.errors);
