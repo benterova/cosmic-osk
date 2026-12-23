@@ -35,6 +35,10 @@ trait Ei {
 
     #[zbus(signal)]
     async fn deactivated(&self) -> zbus::Result<()>;
+
+    /// The user has left the application or gone back: hide, also if the keyboard was opened by hand
+    #[zbus(signal)]
+    async fn hide(&self) -> zbus::Result<()>;
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +157,15 @@ async fn open_connection(
                         "failed to receive deactivated signal from cosmic-comp: {:?}",
                         err
                     );
+                }
+            }
+
+            match proxy.receive_hide().await {
+                Ok(stream) => {
+                    select_all.push(Box::new(stream.map(|_| action::app(Message::Hide))));
+                }
+                Err(err) => {
+                    log::warn!("failed to receive hide signal from cosmic-comp: {:?}", err);
                 }
             }
 
