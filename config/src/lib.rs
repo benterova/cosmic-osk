@@ -24,6 +24,10 @@ pub struct Config {
     pub ime_activation: bool,
     /// Show numpad
     pub numpad: bool,
+    /// Use large keys arranged for touch typing on a tablet
+    pub tablet_layout: bool,
+    /// Show Esc, Tab, Ctrl, Alt and the arrow keys above the tablet layout
+    pub terminal_row: bool,
 }
 
 impl Config {
@@ -56,6 +60,8 @@ impl Default for Config {
             gamepad_shortcut: false,
             ime_activation: false,
             numpad: false,
+            tablet_layout: false,
+            terminal_row: false,
         }
     }
 }

@@ -48,6 +48,8 @@ pub mod localize;
 
 mod menu;
 
+mod tablet;
+
 fn config_theme(config: &Config) -> theme::Theme {
     match config.app_theme {
         AppTheme::Dark => {
@@ -242,6 +244,7 @@ pub enum Message {
     SetImeActivation(bool),
     SetNumpad(bool),
     Size(Size),
+    Tablet(tablet::Msg),
     Ei(ei::Msg),
     Gilrs(gilrs::Event),
 }
@@ -278,6 +281,8 @@ pub struct App {
     surface_auto_pos: bool,
     surface_id: Option<window::Id>,
     surface_rect: Rectangle,
+    /// Whether the surface was created for the tablet layout
+    tablet_shown: bool,
     xkb_keymap: Option<xkb::Keymap>,
     xkb_state: Option<xkb::State>,
     // TODO reis state
@@ -286,6 +291,9 @@ pub struct App {
     ei_keyboard: Option<(reis::ei::Device, reis::ei::Keyboard)>,
     ei_pointer: Option<(reis::ei::Device, reis::ei::Pointer)>,
     ei_scroll: Option<(reis::ei::Device, reis::ei::Scroll)>,
+    ei_text: Option<(reis::ei::Device, reis::ei::Text)>,
+    dbus: Option<zbus::Connection>,
+    tablet: tablet::Tablet,
     gamepads: HashMap<gilrs::GamepadId, GamepadState>,
     gamepad_shown: bool,
     layer: Layer,
@@ -327,7 +335,13 @@ impl App {
             if self.surface_id.is_some() {
                 let old = self.surface_rect;
                 self.update_surface_rect();
-                if old != self.surface_rect {
+                if self.config.tablet_layout && self.tablet_shown {
+                    let new = std::mem::replace(&mut self.surface_rect, old);
+                    if new != old {
+                        tasks.push(self.resize_tablet());
+                    }
+                } else if old != self.surface_rect || self.config.tablet_layout != self.tablet_shown
+                {
                     //TODO: smarter way of updating size
                     tasks.push(self.hide(false));
                     tasks.push(self.show(self.show_reason));
@@ -358,6 +372,7 @@ impl App {
         }
 
         self.release_all();
+        self.reset_tablet();
         if let Some(surface_id) = self.surface_id.take() {
             layer_surface::destroy_layer_surface(surface_id)
         } else {
@@ -365,7 +380,16 @@ impl App {
         }
     }
 
+    /// The tablet layout is always docked
+    fn is_docked(&self) -> bool {
+        self.docked || self.config.tablet_layout
+    }
+
     pub fn update_surface_rect(&mut self) {
+        if self.config.tablet_layout {
+            self.update_tablet_height();
+            return;
+        }
         self.surface_rect.width = 0.0;
         self.surface_rect.height = 0.0;
         if let Some(layouts) = &self.layouts {
@@ -412,6 +436,7 @@ impl App {
         }
 
         self.show_reason = reason;
+        self.tablet_shown = self.config.tablet_layout;
 
         self.update_surface_rect();
 
@@ -434,7 +459,7 @@ impl App {
                 right: 0,
             },
             exclusive_zone: self.surface_rect.height as i32,
-            size_limits: if self.docked {
+            size_limits: if self.is_docked() {
                 // The keys shrink to the display width, see `key_width`
                 Limits::NONE.min_height(self.surface_rect.height)
             } else {
@@ -445,7 +470,7 @@ impl App {
         };
 
         // Adjustments for floating mode
-        if !self.docked {
+        if !self.is_docked() {
             settings.anchor |= Anchor::TOP;
             settings.input_zone = Some(vec![self.surface_rect]);
             settings.size = None;
@@ -533,6 +558,10 @@ impl App {
     }
 
     pub fn move_focus(&mut self, dir: FocusDirection) -> Task<Message> {
+        if self.config.tablet_layout {
+            return Task::none();
+        }
+
         let (mut index, rect) = match self.find_focus() {
             Some((index, rect, _)) => (index, rect),
             //TODO: default to middle of layout?
@@ -670,6 +699,7 @@ impl Application for App {
             surface_auto_pos: true,
             surface_id: None,
             surface_rect: Rectangle::default(),
+            tablet_shown: false,
             xkb_keymap: None,
             xkb_state: None,
             ei_conn: None,
@@ -677,6 +707,9 @@ impl Application for App {
             ei_keyboard: None,
             ei_pointer: None,
             ei_scroll: None,
+            ei_text: None,
+            dbus: None,
+            tablet: tablet::Tablet::default(),
             gamepads: HashMap::new(),
             gamepad_shown: false,
             layer: Layer::Top,
@@ -703,6 +736,7 @@ impl Application for App {
     }
 
     fn dbus_connection(&mut self, conn: zbus::Connection) -> Task<Message> {
+        self.dbus = Some(conn.clone());
         Task::stream(ei::stream(conn))
     }
 
@@ -741,7 +775,7 @@ impl Application for App {
                 return self.update_config();
             }
             Message::Dock(dock) => {
-                if dock != self.docked {
+                if dock != self.docked && !self.config.tablet_layout {
                     let hide_task = self.hide(false);
                     self.docked = dock;
                     let show_task = self.show(self.show_reason);
@@ -957,6 +991,9 @@ impl Application for App {
             Message::Size(size) => {
                 log::info!("size: {:?}", size);
                 self.size = size;
+                if self.config.tablet_layout {
+                    return self.resize_tablet();
+                }
                 if let Some(surface_id) = self.surface_id
                     && !self.docked
                 {
@@ -991,6 +1028,9 @@ impl Application for App {
                     return Task::batch(tasks);
                 }
             }
+            Message::Tablet(msg) => {
+                return self.update_tablet(msg);
+            }
             Message::Ei(evt) => {
                 match evt {
                     ei::Msg::Connection(conn) => {
@@ -1005,7 +1045,8 @@ impl Application for App {
                             DeviceCapability::Keyboard
                                 | DeviceCapability::Button
                                 | DeviceCapability::Pointer
-                                | DeviceCapability::Scroll,
+                                | DeviceCapability::Scroll
+                                | DeviceCapability::Text,
                         );
                         let _ = self.ei_conn.as_ref().unwrap().flush();
                     }
@@ -1042,6 +1083,15 @@ impl Application for App {
                             start = true;
                         }
 
+                        if evt.device.has_capability(DeviceCapability::Text) {
+                            log::info!("  has text");
+                            self.ei_text = Some((
+                                evt.device.device().clone(),
+                                evt.device.interface::<reis::ei::Text>().unwrap(),
+                            ));
+                            start = true;
+                        }
+
                         if evt.device.has_capability(DeviceCapability::Keyboard) {
                             log::info!("  has keyboard");
                             self.ei_keyboard = Some((
@@ -1065,6 +1115,7 @@ impl Application for App {
                             };
 
                             self.xkb_state = Some(xkb::State::new(&xkb_keymap));
+                            self.tablet.set_keymap(&xkb_keymap);
                             self.xkb_keymap = Some(xkb_keymap);
                             return self.update_config();
                         }
@@ -1076,7 +1127,7 @@ impl Application for App {
                         }
                     }
                     ei::Msg::Event(reis::event::EiEvent::KeyboardModifiers(evt)) => {
-                        self.group = evt.group;
+                        let old_group = std::mem::replace(&mut self.group, evt.group);
                         if let Some(xkb_state) = &mut self.xkb_state {
                             xkb_state.update_mask(
                                 evt.depressed,
@@ -1086,6 +1137,10 @@ impl Application for App {
                                 evt.group,
                                 evt.group,
                             );
+                        }
+                        // Another xkb layout may have another number of rows
+                        if self.config.tablet_layout && old_group != self.group {
+                            return self.resize_tablet();
                         }
                     }
                     _ => {}
@@ -1315,6 +1370,10 @@ impl Application for App {
     }
 
     fn view_window(&self, _id: window::Id) -> Element<'_, Message> {
+        if self.config.tablet_layout {
+            return self.tablet_view();
+        }
+
         let cosmic_theme::Spacing {
             space_l,
             space_s,
@@ -1587,7 +1646,9 @@ impl Application for App {
     fn subscription(&self) -> Subscription<Message> {
         struct GilrsSubscription;
 
-        Subscription::batch([
+        let input = if self.config.tablet_layout {
+            self.tablet_subscription()
+        } else {
             event::listen_with(|event, status, _surface_id| match (event, status) {
                 //TODO: use mouse position at start of drag
                 (
@@ -1624,7 +1685,12 @@ impl Application for App {
                     _,
                 ) => Some(Message::Size(size)),
                 _ => None,
-            }),
+            })
+        };
+
+        Subscription::batch([
+            input,
+            Self::output_subscription(),
             Config::subscription().map(|update| {
                 if !update.errors.is_empty() {
                     log::warn!("config errors: {:?}", update.errors);
