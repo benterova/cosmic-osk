@@ -49,18 +49,32 @@ pub fn stream(
     async {
         let mut select_all = SelectAll::new();
         let conn = open_connection(zbus, &mut select_all).await;
-        // TODO Exit process on error or end of stream?
         let (connection, events) = conn
             .handshake_tokio("cosmic-osk", ei::handshake::ContextType::Sender)
             .await
             .unwrap();
         select_all.push(Box::new(
-            events.map(|x| action::app(Message::Ei(Msg::Event(x.unwrap())))),
+            events
+                .map(Some)
+                .chain(futures::stream::once(std::future::ready(None)))
+                .map(|event| match event {
+                    Some(Ok(event)) => action::app(Message::Ei(Msg::Event(event))),
+                    Some(Err(err)) => exit_disconnected(&err.to_string()),
+                    None => exit_disconnected("end of stream"),
+                }),
         ));
         futures::stream::once(async move { action::app(Message::Ei(Msg::Connection(connection))) })
             .chain(select_all)
     }
     .flatten_stream()
+}
+
+/// Without the compositor there is nobody to type for. Exit from here instead of asking the main
+/// loop to: once the Wayland connection is gone, iced's Wayland thread spins and queues events
+/// faster than the main loop takes them, which fills the memory within minutes.
+fn exit_disconnected(reason: &str) -> ! {
+    log::error!("lost the connection to the compositor: {reason}");
+    std::process::exit(1);
 }
 
 async fn open_connection(
