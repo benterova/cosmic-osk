@@ -498,7 +498,11 @@ mod tests {
         let mut found = [0; 3];
         for word in list {
             let path = finger_path(word, &keys, finger, &mut random);
-            let matches = words.find_with(&path, &keys, 5, weights);
+            let mut matches = words.find_with(&path, &keys, 5, weights);
+            // The keyboard types nothing then
+            if (matches.first()).is_some_and(|first| first.distance > crate::glide::FARTHEST) {
+                matches.clear();
+            }
             let place = matches.iter().position(|found| found.word == *word);
             for (count, limit) in found.iter_mut().zip([1, 4, 5]) {
                 *count += usize::from(place.is_some_and(|place| place < limit));

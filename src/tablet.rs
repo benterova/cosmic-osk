@@ -1300,7 +1300,9 @@ impl App {
         Task::none()
     }
 
-    /// The path of a finger that came down on a letter, if words can be swiped now
+    /// The path of a finger that came down on a letter, or next to it on a key that does nothing
+    /// before the finger lifts, if words can be swiped now. A word that begins a little too low
+    /// must not press Enter.
     fn begin_trace(&self, key: &Key, origin: Rectangle, point: Point) -> Option<Trace> {
         let letter = |key: &Key| match key.cap {
             Cap::Char { base, .. } if base.is_alphabetic() => Some(base),
@@ -1311,8 +1313,12 @@ impl App {
             .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
         // A finger may hold shift meanwhile
         let alone = (self.tablet.presses.iter()).all(|press| press.key.cap == Cap::Shift);
-        letter(key)?;
-        if self.tablet.page != Page::Letters || modified || !alone || !self.glide_offered() {
+        if !matches!(key.cap, Cap::Char { .. } | Cap::Tap("RTRN"))
+            || self.tablet.page != Page::Letters
+            || modified
+            || !alone
+            || !self.glide_offered()
+        {
             return None;
         }
         let letters: Vec<(char, Rectangle)> = self

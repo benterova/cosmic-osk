@@ -51,7 +51,7 @@ const OFFER: Duration = Duration::from_secs(10);
 /// Largest number of other words that are offered
 pub const OTHERS: usize = 4;
 /// Paths that are farther from every word, in keys, type nothing
-const FARTHEST: f32 = 0.9;
+pub const FARTHEST: f32 = 0.9;
 /// The same if the path may as well be a swipe down
 const FARTHEST_DOWN: f32 = 0.5;
 /// Number of characters that are remembered
