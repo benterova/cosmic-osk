@@ -46,6 +46,9 @@ const STILL: Duration = Duration::from_millis(60);
 /// When nothing arrived for this long, what comes next is late and tells no speed. Touches have no
 /// time of their own.
 const STALL: Duration = Duration::from_millis(35);
+/// A finger that went this far within `UNDERWAY_TIME` does not rest, however slow it is
+const UNDERWAY: f32 = 8.0;
+const UNDERWAY_TIME: Duration = Duration::from_millis(150);
 /// How long other words are offered
 const OFFER: Duration = Duration::from_secs(10);
 /// Largest number of other words that are offered
@@ -78,6 +81,8 @@ pub struct Trace {
     pub height: f32,
     /// The finger left the first key
     left: bool,
+    /// How far it may go on the first key and still tap it, if that is limited
+    limit: Option<f32>,
     /// It went down as fast as if to throw the keyboard away
     fell: bool,
     /// How far it went sideways and down
@@ -110,9 +115,16 @@ impl Trace {
             bottom,
             height,
             left: false,
+            limit: None,
             fell: false,
             extent: Size::ZERO,
         }
+    }
+
+    /// For a key that does harm if a word begins on it: going over a third of the key is no tap
+    pub fn limited(mut self) -> Self {
+        self.limit = Some((self.origin.width / 3.0).max(START));
+        self
     }
 
     /// The finger moved. `falling` tells whether it is as fast as to throw the keyboard away.
@@ -120,7 +132,15 @@ impl Trace {
         let start = self.points[0].0;
         self.extent.width = self.extent.width.max((point.x - start.x).abs());
         self.extent.height = self.extent.height.max(point.y - start.y);
-        self.left |= crate::tablet::distance(&self.origin, point) > SLOP;
+        let outside = crate::tablet::distance(&self.origin, point) > SLOP;
+        self.left |= match self.limit {
+            None => outside,
+            // A tap at the edge of the key that wanders off is still one
+            Some(limit) => {
+                let moved = (point - start).x.hypot((point - start).y);
+                moved >= limit || outside && moved >= START
+            }
+        };
         self.fell |= falling && self.is_straight_down();
         match self.points.last_mut() {
             // A finger that rests must not fill the memory
@@ -139,7 +159,23 @@ impl Trace {
     }
 
     pub fn is_begun(&self) -> bool {
-        self.moved() >= START
+        if self.limit.is_some() {
+            self.left
+        } else {
+            self.moved() >= START
+        }
+    }
+
+    /// Whether the finger still moves, so that it may be a slow start of a word
+    pub fn is_underway(&self, now: Instant) -> bool {
+        let before = self
+            .points
+            .iter()
+            .rev()
+            .find(|(_, at)| now.saturating_duration_since(*at) >= UNDERWAY_TIME)
+            .unwrap_or(&self.points[0]);
+        let moved = self.end() - before.0;
+        moved.x.hypot(moved.y) >= UNDERWAY
     }
 
     /// Whether the finger is on its way and does not rest on its key
@@ -752,6 +788,34 @@ mod tests {
         // Down and up again
         let back = [(40.0, 30.0, 0), (45.0, 190.0, 100), (45.0, 40.0, 250)];
         assert_eq!(result(&back, 260), Traced::Nothing);
+    }
+
+    #[test]
+    fn little_is_a_tap_on_a_limited_key() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Backspace in both orientations
+        for (width, limit) in [(184.0, 61.0), (113.0, 38.0)] {
+            let key = Rectangle::new(Point::new(600.0, 160.0), Size::new(width, 70.0));
+            let begin = |x| Trace::new(Point::new(x, 190.0), start, key, &[], 330.0).limited();
+            let mut trace = begin(700.0);
+            trace.push(Point::new(700.0 - limit + 2.0, 190.0), at(100), false);
+            assert!(!trace.is_begun());
+            assert_eq!(trace.result(at(110)), Traced::Tap);
+            assert!(trace.is_underway(at(110)));
+            assert!(!trace.is_underway(at(300)));
+            trace.push(Point::new(700.0 - limit - 2.0, 190.0), at(310), false);
+            assert!(trace.is_begun());
+            // Also when it comes back
+            trace.push(Point::new(700.0, 190.0), at(400), false);
+            assert_eq!(trace.result(at(410)), Traced::Word);
+            // Off the edge
+            let mut trace = begin(605.0);
+            trace.push(Point::new(585.0, 190.0), at(50), false);
+            assert_eq!(trace.result(at(60)), Traced::Tap);
+            trace.push(Point::new(560.0, 190.0), at(80), false);
+            assert_eq!(trace.result(at(90)), Traced::Word);
+        }
     }
 
     fn context(text: &str) -> Context {

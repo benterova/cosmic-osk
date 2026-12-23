@@ -63,6 +63,9 @@ const LONG_PRESS: Duration = Duration::from_millis(350);
 const DOUBLE_TAP: Duration = Duration::from_millis(400);
 /// Between two presses of a key that the keyboard itself repeats
 const REPEAT: Duration = Duration::from_millis(50);
+/// The same for Backspace, and when it begins, like the repetition of a real key
+const REPEAT_DELETE: Duration = Duration::from_millis(40);
+const DELETE_DELAY: Duration = Duration::from_millis(600);
 /// How far a finger moves on an arrow key for each step of the cursor
 const CURSOR_STEP: Size = Size::new(16.0, 26.0);
 /// The same on the space bar, where changing the line is not what the finger is there for
@@ -504,6 +507,12 @@ impl Press {
         self.key.cap.is_arrow() || self.strip.is_some() && matches!(self.key.cap, Cap::Hold(_))
     }
 
+    /// Whether this is Backspace and a word may begin on it. It deletes when the finger lifts, or
+    /// rests on it for a while, so that a swipe never deletes anything.
+    fn deletes_later(&self) -> bool {
+        self.key.cap == Cap::Hold("BKSP") && self.trace.is_some()
+    }
+
     /// Whether a finger that went as far as `moved` begins to move the cursor
     fn begins_cursor(&self, moved: Vector, now: Instant) -> bool {
         if self.key.cap.is_space() {
@@ -538,6 +547,9 @@ impl Press {
         match self.key.cap {
             // A finger that moved the cursor on the space bar types no space
             Cap::Char { .. } | Cap::Tap(_) | Cap::Chord(_) | Cap::Text(_) | Cap::Word(_) => {
+                matches!(self.gesture, Gesture::None | Gesture::Glide)
+            }
+            Cap::Hold(_) if self.deletes_later() => {
                 matches!(self.gesture, Gesture::None | Gesture::Glide)
             }
             Cap::Hold(_) => self.is_deferred() && self.gesture == Gesture::None,
@@ -1300,9 +1312,9 @@ impl App {
         Task::none()
     }
 
-    /// The path of a finger that came down on a letter, or next to it on a key that does nothing
-    /// before the finger lifts, if words can be swiped now. A word that begins a little too low
-    /// must not press Enter.
+    /// The path of a finger that came down on a letter, or next to it on a key that can wait until
+    /// the finger lifts, if words can be swiped now. A word that begins a little too low or too far
+    /// to the right must not press Enter or delete anything.
     fn begin_trace(&self, key: &Key, origin: Rectangle, point: Point) -> Option<Trace> {
         let letter = |key: &Key| match key.cap {
             Cap::Char { base, .. } if base.is_alphabetic() => Some(base),
@@ -1313,7 +1325,8 @@ impl App {
             .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
         // A finger may hold shift meanwhile
         let alone = (self.tablet.presses.iter()).all(|press| press.key.cap == Cap::Shift);
-        if !matches!(key.cap, Cap::Char { .. } | Cap::Tap("RTRN"))
+        let delete = key.cap == Cap::Hold("BKSP");
+        if !(delete || matches!(key.cap, Cap::Char { .. } | Cap::Tap("RTRN")))
             || self.tablet.page != Page::Letters
             || modified
             || !alone
@@ -1328,7 +1341,8 @@ impl App {
             .filter_map(|(key, rect)| Some((letter(&key)?, rect)))
             .collect();
         let height = self.size.height;
-        Some(Trace::new(point, Instant::now(), origin, &letters, height))
+        let trace = Trace::new(point, Instant::now(), origin, &letters, height);
+        Some(if delete { trace.limited() } else { trace })
     }
 
     /// Whether letters come out in upper case, including a caps lock on a physical keyboard
@@ -1566,7 +1580,7 @@ impl App {
             return self.finish_glide(&press, &trace);
         }
         // The application may have repeated it, so what is before the cursor is not known
-        if press.key.cap == Cap::Hold("BKSP") && press.began.elapsed() > LONG_PRESS {
+        if press.key.cap == Cap::Hold("BKSP") && !pending && press.began.elapsed() > LONG_PRESS {
             self.set_glide_context(Context::default());
         }
         if let Some(modifier) = press.key.cap.modifier() {
@@ -1605,6 +1619,10 @@ impl App {
                     self.type_tablet_char(c);
                     self.use_tablet_shift();
                 }
+            }
+            Cap::Hold("BKSP") => {
+                let keys = self.press_tablet_backspace();
+                self.tablet_keys(keys.into_iter(), false);
             }
             Cap::Tap(name) | Cap::Hold(name) => {
                 let mut context = self.glide_context();
@@ -1923,6 +1941,7 @@ impl App {
                     Some(_) => None,
                 };
                 match &press.key.cap {
+                    Cap::Hold(_) if press.deletes_later() => {}
                     Cap::Hold("BKSP") if !press.is_deferred() => {
                         press.held = self.press_tablet_backspace();
                     }
@@ -2075,8 +2094,19 @@ impl App {
                     .iter()
                     .position(|press| press.since == since)
                 {
-                    let press = &self.tablet.presses[index];
-                    if let (true, Cap::Hold(name)) = (press.is_deferred(), &press.key.cap) {
+                    let press = &mut self.tablet.presses[index];
+                    if press.deletes_later() && press.gesture == Gesture::None {
+                        let now = Instant::now();
+                        if press.trace.as_ref().is_some_and(|t| t.is_underway(now)) {
+                            // It may still become a word. Look again later.
+                            press.since = now;
+                            return Task::none();
+                        }
+                        press.trace = None;
+                        press.gesture = Gesture::Repeat;
+                        let keys = self.press_tablet_backspace();
+                        self.tablet_keys(keys.into_iter(), false);
+                    } else if let (true, Cap::Hold(name)) = (press.is_deferred(), &press.key.cap) {
                         let name = *name;
                         if press.gesture == Gesture::None {
                             let held = self.take_all_tablet_mods();
@@ -2150,7 +2180,9 @@ impl App {
             .iter()
             .find(|press| {
                 press.gesture == Gesture::None
-                    && (press.is_deferred() || !self.tablet_options(&press.key).is_empty())
+                    && (press.is_deferred()
+                        || press.deletes_later()
+                        || !self.tablet_options(&press.key).is_empty())
             })
             .map(|press| press.since);
         let repeat = self
@@ -2158,7 +2190,10 @@ impl App {
             .presses
             .iter()
             .find(|press| press.gesture == Gesture::Repeat)
-            .map(|press| press.since);
+            .map(|press| {
+                let delete = press.key.cap == Cap::Hold("BKSP") && press.strip.is_none();
+                (press.since, delete)
+            });
         Subscription::batch([
             event::listen_with(|event, _, _| {
                 let touch = match event {
@@ -2198,13 +2233,17 @@ impl App {
                 None => Subscription::none(),
             },
             match repeat {
-                Some(since) => Subscription::run_with((since, "repeat"), |&(since, _)| {
+                Some(repeat) => Subscription::run_with(repeat, |&(since, delete)| {
                     stream::channel(
                         1,
                         move |mut output: futures::channel::mpsc::Sender<Message>| async move {
                             let message = || Message::Tablet(Msg::Repeat(since));
+                            if delete {
+                                tokio::time::sleep_until((since + DELETE_DELAY).into()).await;
+                            }
                             loop {
-                                tokio::time::sleep(REPEAT).await;
+                                let pause = if delete { REPEAT_DELETE } else { REPEAT };
+                                tokio::time::sleep(pause).await;
                                 if output.send(message()).await.is_err() {
                                     return;
                                 }
