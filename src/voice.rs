@@ -10,7 +10,6 @@
 use cosmic::{
     app::Task,
     iced::{
-        Subscription,
         futures::{StreamExt, channel::mpsc},
         touch::Finger,
     },
@@ -28,7 +27,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
 
-use crate::{App, Message, fl, windows};
+use crate::{App, Message, fl};
 
 const PROGRAM: &str = "tablet-dictate";
 /// Exit status of `HELPER` when no recording was started
@@ -282,22 +281,13 @@ impl App {
         }
     }
 
-    pub fn voice_subscription(&self) -> Subscription<Message> {
-        if self.surface_id.is_some() && self.voice_enabled() {
-            Subscription::run(windows::activated)
-                .map(|windows| Message::Voice(Msg::Windows(windows)))
-        } else {
-            Subscription::none()
-        }
-    }
-
     /// The keyboard is hidden
     pub fn reset_voice(&mut self) -> Task<Message> {
-        // The windows are not followed while the keyboard is hidden
-        self.voice.windows.clear();
         self.voice.notice = None;
         self.voice.joined = false;
-        self.refresh_voice()
+        // The key may still be offered, but nothing may record or type for a hidden keyboard
+        let cancelled = self.cancel_voice(None);
+        Task::batch([cancelled, self.refresh_voice()])
     }
 
     /// A text field was enabled or disabled
@@ -466,8 +456,10 @@ impl App {
                 self.voice.notice.take_if(|(notice, _)| *notice == id);
             }
             Msg::Windows(windows) => {
-                self.voice.windows = windows;
-                return self.voice_focus_moved();
+                if windows != self.voice.windows {
+                    self.voice.windows = windows;
+                    return self.voice_focus_moved();
+                }
             }
         }
         Task::none()

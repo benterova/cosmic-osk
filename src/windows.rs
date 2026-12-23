@@ -29,19 +29,28 @@ use cosmic::{
 use std::{error::Error, io::ErrorKind};
 use tokio::io::{Interest, unix::AsyncFd};
 
+/// A window that has the focus
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Window {
+    pub id: String,
+    pub app_id: String,
+}
+
 struct Windows {
     registry: RegistryState,
     info: ToplevelInfoState,
 }
 
 impl Windows {
-    /// Identifiers of the windows that have the focus
-    fn activated(&self) -> Vec<String> {
-        let mut activated: Vec<String> = self
+    fn activated(&self) -> Vec<Window> {
+        let mut activated: Vec<Window> = self
             .info
             .toplevels()
             .filter(|info| info.state.contains(&State::Activated))
-            .map(|info| info.identifier.clone())
+            .map(|info| Window {
+                id: info.identifier.clone(),
+                app_id: info.app_id.clone(),
+            })
             .collect();
         activated.sort();
         activated
@@ -50,15 +59,15 @@ impl Windows {
 
 /// Lists the windows that have the focus, at first and whenever that changes. Ends at once on a
 /// compositor that does not tell.
-pub fn activated() -> impl futures::Stream<Item = Vec<String>> {
-    stream::channel(4, |output: Sender<Vec<String>>| async move {
+pub fn activated() -> impl futures::Stream<Item = Vec<Window>> {
+    stream::channel(4, |output: Sender<Vec<Window>>| async move {
         if let Err(err) = follow(output).await {
             log::warn!("cannot follow the focus of windows: {err}");
         }
     })
 }
 
-async fn follow(mut output: Sender<Vec<String>>) -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn follow(mut output: Sender<Vec<Window>>) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (conn, mut queue, mut windows) = tokio::task::spawn_blocking(connect).await??;
     let fd = conn.backend().poll_fd().try_clone_to_owned()?;
     // SAFETY: an `OwnedFd` stays open and the same for as long as `AsyncFd` holds it

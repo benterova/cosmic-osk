@@ -2,6 +2,7 @@
 
 use cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AppTheme {
@@ -30,6 +31,12 @@ pub struct Config {
     pub terminal_row: bool,
     /// Offer a key for voice typing in the tablet layout, if `tablet-dictate` is installed
     pub voice_typing: bool,
+    /// Height of the tablet layout in percent of the normal one, from 70 to 150
+    pub keyboard_height: u32,
+    /// Show only the rows above the letters, where the layout has some
+    pub keys_only: bool,
+    /// Layouts chosen by hand, by app id and, for special text fields, their kind
+    pub layout_choices: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -65,6 +72,9 @@ impl Default for Config {
             tablet_layout: false,
             terminal_row: false,
             voice_typing: true,
+            keyboard_height: 100,
+            keys_only: false,
+            layout_choices: BTreeMap::new(),
         }
     }
 }

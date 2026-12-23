@@ -1,0 +1,16 @@
+(
+    max_width: 480,
+    rows: [
+        [Char('1'), Char('2'), Char('3')],
+        [Char('4'), Char('5'), Char('6')],
+        [Char('7'), Char('8'), Char('9')],
+        [
+            With(key: Key("Backspace"), width: 0.5),
+            // A PIN field may take letters too
+            With(key: Layout("normal"), label: "ABC", width: 0.5),
+            Char('0'),
+            With(key: Key("Enter"), width: 0.5),
+            With(key: Command(Hide), width: 0.5),
+        ],
+    ],
+)

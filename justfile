@@ -58,10 +58,12 @@ run *args:
 # Installs files
 install:
     install -Dm0755 {{bin-src}} {{bin-dst}}
+    install -Dm0644 -t {{base-dir}}/share/cosmic-osk res/layouts/*
 
 # Uninstalls installed files
 uninstall:
     rm {{bin-dst}}
+    rm -r {{base-dir}}/share/cosmic-osk
 
 # Vendor dependencies locally
 vendor:

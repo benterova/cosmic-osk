@@ -17,7 +17,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
 
-use crate::{Message, voice::is_sensitive};
+use crate::{Message, layouts::Purpose, voice::is_sensitive};
 
 const DEVICE_TYPE_KEYBOARD: u32 = 1;
 const DEVICE_TYPE_POINTER: u32 = 2;
@@ -127,6 +127,7 @@ async fn open_connection(
                     action::app(Message::ImActive {
                         active: true,
                         sensitive: is_sensitive(content_hint, content_purpose),
+                        purpose: content_purpose.into(),
                     })
                 }))),
                 Err(err) => {
@@ -143,6 +144,7 @@ async fn open_connection(
                         action::app(Message::ImActive {
                             active: false,
                             sensitive: false,
+                            purpose: Purpose::default(),
                         })
                     })));
                 }

@@ -46,6 +46,8 @@ mod layout;
 
 pub mod localize;
 
+mod layouts;
+
 mod menu;
 
 mod tablet;
@@ -235,6 +237,8 @@ pub enum Message {
         active: bool,
         /// The text field asks for a secret
         sensitive: bool,
+        /// Kind of the text field
+        purpose: layouts::Purpose,
     },
     ImActiveTimeout {
         active: bool,
@@ -335,9 +339,10 @@ impl App {
     }
 
     pub fn update_config(&mut self) -> Task<Message> {
-        let mut tasks = Vec::with_capacity(5);
+        let mut tasks = Vec::with_capacity(6);
 
         tasks.push(self.refresh_voice());
+        tasks.push(self.refresh_tablet_layout());
 
         if let Some(xkb_keymap) = &self.xkb_keymap {
             //TODO: only run when layout related config changes
@@ -723,7 +728,7 @@ impl Application for App {
             ei_scroll: None,
             ei_text: None,
             dbus: None,
-            tablet: tablet::Tablet::default(),
+            tablet: tablet::Tablet::load(),
             voice: voice::Voice::default(),
             gamepads: HashMap::new(),
             gamepad_shown: false,
@@ -909,9 +914,17 @@ impl Application for App {
             Message::Hide => {
                 return self.hide(true);
             }
-            Message::ImActive { active, sensitive } => {
-                log::info!("im active: {}, sensitive: {}", active, sensitive);
-                let voice_task = self.voice_field_changed(sensitive);
+            Message::ImActive {
+                active,
+                sensitive,
+                purpose,
+            } => {
+                log::info!("im active: {active}, sensitive: {sensitive}, purpose: {purpose:?}");
+                let mut tasks = vec![self.voice_field_changed(sensitive)];
+                // Without a text field the last layout stays, as the keyboard is about to hide
+                if active {
+                    tasks.push(self.tablet_field_changed(purpose));
+                }
 
                 if self.config.ime_activation && self.surface_id.is_some() != active {
                     //TODO: ideal timeout time?
@@ -922,7 +935,7 @@ impl Application for App {
                 } else {
                     self.ime_timeout = None;
                 }
-                return voice_task;
+                return Task::batch(tasks);
             }
             Message::ImActiveTimeout { active } => {
                 log::info!("im active timeout: {}", active);
@@ -1711,7 +1724,7 @@ impl Application for App {
         Subscription::batch([
             input,
             Self::output_subscription(),
-            self.voice_subscription(),
+            self.tablet_context_subscription(),
             Config::subscription().map(|update| {
                 if !update.errors.is_empty() {
                     log::warn!("config errors: {:?}", update.errors);

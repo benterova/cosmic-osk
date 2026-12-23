@@ -1,0 +1,15 @@
+(
+    max_width: 640,
+    rows: [
+        [Char('1'), Char('2'), Char('3'), Key("Backspace")],
+        [Char('4'), Char('5'), Char('6'), With(key: Char('+'), hold: [Char('('), Char(')'), Char('-'), Char('/')])],
+        [Char('7'), Char('8'), Char('9'), Key("Enter")],
+        [
+            Char('*'),
+            Char('0'),
+            Char('#'),
+            With(key: Layout("normal"), label: "ABC", width: 0.5),
+            With(key: Command(Hide), width: 0.5),
+        ],
+    ],
+)

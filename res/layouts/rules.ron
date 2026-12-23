@@ -1,0 +1,33 @@
+// Which layout is used for what. The first rule that matches wins; without one it is "normal".
+// Rules in ~/.config/cosmic-osk/rules.ron come before these. See README.md.
+[
+    (purpose: [Pin], layout: "pin"),
+    (purpose: [Password], layout: "password"),
+    (purpose: [Digits, Number, Date, Time, Datetime], layout: "number"),
+    (purpose: [Phone], layout: "phone"),
+    (purpose: [Url], layout: "url"),
+    (purpose: [Email], layout: "email"),
+    (purpose: [Terminal], layout: "terminal"),
+    // Terminals that do not tell the kind of their text field
+    (
+        app: [
+            "com.system76.CosmicTerm",
+            "foot",
+            "footclient",
+            "Alacritty",
+            "kitty",
+            "com.mitchellh.ghostty",
+            "org.wezfurlong.wezterm",
+            "org.gnome.Console",
+            "org.gnome.Ptyxis*",
+            "org.gnome.Terminal",
+            "gnome-terminal-server",
+            "org.kde.konsole",
+            "com.gexperts.Tilix",
+            "com.raggesilver.BlackBox",
+            "xterm",
+            "uxterm",
+        ],
+        layout: "terminal",
+    ),
+]

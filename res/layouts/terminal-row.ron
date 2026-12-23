@@ -1,0 +1,15 @@
+// Shown above every layout without rows of its own while the key "Ctrl…" on the symbol pages is on
+(
+    above: [
+        Row([
+            Key("Esc"),
+            Key("Tab"),
+            Modifier(Ctrl),
+            Modifier(Alt),
+            Key("Left"),
+            Key("Down"),
+            Key("Up"),
+            Key("Right"),
+        ]),
+    ],
+)

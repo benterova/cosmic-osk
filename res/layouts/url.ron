@@ -1,0 +1,13 @@
+// Addresses are not dictated, which leaves room for the keys that they need
+(
+    extends: "normal",
+    append: {2: [Char('-')]},
+    replace: {
+        ",": [With(key: Char('/'), hold: [Char(':'), Char('?'), Char('='), Char('&'), Char('#'), Char('_')])],
+        ".": [
+            Same,
+            With(key: Text(".com"), hold: [Text(".org"), Text(".net"), Text(".de"), Text("https://"), Text("www.")]),
+        ],
+        "talk": [],
+    },
+)
