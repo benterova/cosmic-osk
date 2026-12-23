@@ -386,6 +386,25 @@ impl App {
         self.surface_rect.height += 32.0;
     }
 
+    /// Width of a one unit wide key. When docked on a display that is narrower than the
+    /// keyboard, such as a tablet in portrait, the keys shrink so that every key stays reachable.
+    fn key_width(&self) -> f32 {
+        let key_size = self.key_size as f32;
+        match self.layout() {
+            Some(layout) if self.docked => fit_key_width(
+                layout.rows.iter().map(|row| {
+                    (
+                        row.iter().map(|key| key.width).sum(),
+                        row.iter().filter(|key| key.spacer).count() * 2 * self.key_padding,
+                    )
+                }),
+                self.size.width - 2.0 * f32::from(theme::spacing().space_s),
+                key_size,
+            ),
+            _ => key_size,
+        }
+    }
+
     pub fn show(&mut self, reason: ShowReason) -> Task<Message> {
         // Without layouts the surface would be created with height 0
         if self.surface_id.is_some() || self.layouts.is_none() {
@@ -415,9 +434,14 @@ impl App {
                 right: 0,
             },
             exclusive_zone: self.surface_rect.height as i32,
-            size_limits: Limits::NONE
-                .min_width(self.surface_rect.width)
-                .min_height(self.surface_rect.height),
+            size_limits: if self.docked {
+                // The keys shrink to the display width, see `key_width`
+                Limits::NONE.min_height(self.surface_rect.height)
+            } else {
+                Limits::NONE
+                    .min_width(self.surface_rect.width)
+                    .min_height(self.surface_rect.height)
+            },
         };
 
         // Adjustments for floating mode
@@ -588,6 +612,18 @@ impl App {
             });
         }
     }
+}
+
+/// Largest key width up to `key_size` at which every row fits into `available` pixels. Rows are
+/// given as their width in keys and the pixels taken by spacers.
+fn fit_key_width(rows: impl Iterator<Item = (f32, usize)>, available: f32, key_size: f32) -> f32 {
+    // The size is unknown until the surface is configured
+    if available <= 0.0 {
+        return key_size;
+    }
+    rows.filter(|(units, _)| *units > 0.0)
+        .map(|(units, spacers)| ((available - spacers as f32) / units).max(1.0))
+        .fold(key_size, f32::min)
 }
 
 /// Implement [`cosmic::Application`] to integrate with COSMIC.
@@ -920,11 +956,11 @@ impl Application for App {
             }
             Message::Size(size) => {
                 log::info!("size: {:?}", size);
+                self.size = size;
                 if let Some(surface_id) = self.surface_id
                     && !self.docked
                 {
                     let mut tasks = Vec::with_capacity(2);
-                    self.size = size;
                     if self.surface_auto_pos {
                         // Automatically position at center bottom when first floated
                         self.surface_rect.x = (size.width - self.surface_rect.width) / 2.0;
@@ -1288,6 +1324,7 @@ impl Application for App {
             ..
         } = theme::spacing();
 
+        let key_width = self.key_width();
         let grid: Element<_> = if let Some(layout) = self.layout() {
             let mut grid = widget::column::with_capacity(layout.rows.len());
             for layout_row in layout.rows.iter() {
@@ -1437,7 +1474,7 @@ impl Application for App {
                         widget::container(button)
                             .padding(self.key_padding as u16)
                             .height(Length::Fixed(self.key_size as f32))
-                            .width(Length::Fixed(self.key_size as f32 * key.width)),
+                            .width(Length::Fixed(key_width * key.width)),
                     );
                 }
                 grid = grid.push(r);
@@ -1643,5 +1680,28 @@ impl Application for App {
                 Subscription::none()
             },
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_key_width;
+
+    #[test]
+    fn keys_keep_their_size_when_they_fit() {
+        let rows = || [(16.0, 0), (15.5, 0)].into_iter();
+        assert_eq!(fit_key_width(rows(), 1248.0, 64.0), 64.0);
+        // Not configured yet
+        assert_eq!(fit_key_width(rows(), -32.0, 64.0), 64.0);
+    }
+
+    #[test]
+    fn keys_shrink_to_the_widest_row() {
+        // 1200 px at 150% is 800 logical pixels, minus the padding
+        assert_eq!(
+            fit_key_width([(16.0, 0), (12.0, 0)].into_iter(), 768.0, 64.0),
+            48.0
+        );
+        assert_eq!(fit_key_width([(20.0, 8)].into_iter(), 768.0, 64.0), 38.0);
     }
 }
