@@ -49,7 +49,7 @@ In `replace`, a key goes by its character, its name below, or `shift`, `space`, 
 | Key | Meaning |
 | --- | --- |
 | `Char('a')` | A character. Shift applies. |
-| `Key("Esc")` | `Esc` `Tab` `Enter` `Space` `Backspace` `Delete` `Insert` `Home` `End` `PageUp` `PageDown` `Left` `Right` `Up` `Down` `Menu` `Print` `Pause` `F1` … `F12`. Those that move or delete repeat while held, sliding on an arrow moves the cursor. |
+| `Key("Esc")` | `Esc` `Tab` `Enter` `Space` `Backspace` `Delete` `Insert` `Home` `End` `PageUp` `PageDown` `Left` `Right` `Up` `Down` `Menu` `Print` `Pause` `F1` … `F12`. Those that move or delete repeat while held. Sliding on an arrow, or sideways on the space bar, moves the cursor. |
 | `Chord("Ctrl+B C")` | Keys with `Ctrl`, `Alt`, `Shift` or `Super`, one after another if there are spaces. |
 | `Modifier(Ctrl)` | `Ctrl`, `Alt`, `Super` or `Shift` for the next key. Two quick taps lock it. |
 | `Text("git status\n")` | A text. `\n` presses Enter. |

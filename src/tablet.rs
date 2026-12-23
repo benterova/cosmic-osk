@@ -15,7 +15,7 @@ use cosmic::{
     cctk::wayland_client::protocol::wl_output::WlOutput,
     cosmic_theme,
     iced::{
-        Alignment, Background, Border, Length, Point, Rectangle, Size, Subscription, event,
+        Alignment, Background, Border, Length, Point, Rectangle, Size, Subscription, Vector, event,
         event::{PlatformSpecific, wayland},
         futures::{self, SinkExt},
         mouse,
@@ -64,6 +64,12 @@ const DOUBLE_TAP: Duration = Duration::from_millis(400);
 const REPEAT: Duration = Duration::from_millis(50);
 /// How far a finger moves on an arrow key for each step of the cursor
 const CURSOR_STEP: Size = Size::new(16.0, 26.0);
+/// The same on the space bar, where changing the line is not what the finger is there for
+const SPACE_STEP: Size = Size::new(16.0, 40.0);
+/// How far a finger has to slide sideways on the space bar until it moves the cursor
+const SPACE_SLOP: f32 = 20.0;
+/// A finger that leaves the space bar sooner was typing, however far it slid
+const SPACE_REST: Duration = Duration::from_millis(80);
 /// How far a finger moves on a row of extra keys to change its page or to fold the letters away
 const SWIPE: f32 = 44.0;
 /// A finger that goes down by `SWIPE` within this time throws the keyboard away. A slower one
@@ -220,6 +226,10 @@ impl Cap {
 
     fn is_arrow(&self) -> bool {
         matches!(self, Self::Hold("LEFT" | "RGHT" | "UP" | "DOWN"))
+    }
+
+    fn is_space(&self) -> bool {
+        matches!(self, Self::Tap("SPCE"))
     }
 }
 
@@ -484,6 +494,17 @@ impl Press {
         self.key.cap.is_arrow() || self.strip.is_some() && matches!(self.key.cap, Cap::Hold(_))
     }
 
+    /// Whether a finger that went as far as `moved` begins to move the cursor
+    fn begins_cursor(&self, moved: Vector, now: Instant) -> bool {
+        if self.key.cap.is_space() {
+            moved.x.abs() > SPACE_SLOP
+                && moved.x.abs() > moved.y.abs()
+                && now.saturating_duration_since(self.began) >= SPACE_REST
+        } else {
+            moved.x.hypot(moved.y) > SLOP
+        }
+    }
+
     /// Whether a finger at `point` throws the keyboard away
     fn is_thrown(&self, point: Point, now: Instant) -> bool {
         let moved = point - self.start;
@@ -500,7 +521,10 @@ impl Press {
     /// Whether the key types something when the finger lifts
     fn types_on_release(&self) -> bool {
         match self.key.cap {
-            Cap::Char { .. } | Cap::Tap(_) | Cap::Chord(_) | Cap::Text(_) => true,
+            // A finger that moved the cursor on the space bar types no space
+            Cap::Char { .. } | Cap::Tap(_) | Cap::Chord(_) | Cap::Text(_) => {
+                self.gesture == Gesture::None
+            }
             Cap::Hold(_) => self.is_deferred() && self.gesture == Gesture::None,
             _ => false,
         }
@@ -1388,7 +1412,7 @@ impl App {
             return Task::none();
         }
         match press.key.cap {
-            Cap::Hold(_) if !pending => Task::none(),
+            Cap::Hold(_) | Cap::Tap(_) if !pending => Task::none(),
             Cap::Voice => self.release_voice(press.finger, press.since),
             Cap::Layouts => {
                 self.open_tablet_popup(&press.key, press.rect, None);
@@ -1561,11 +1585,15 @@ impl App {
     fn tablet_gesture(&mut self, index: usize, point: Point) -> Option<Task<Message>> {
         let press = &self.tablet.presses[index];
         let moved = point - press.start;
-        if press.key.cap.is_arrow() {
+        let space = press.key.cap.is_space();
+        if press.key.cap.is_arrow() || space {
+            let distance = if space { SPACE_STEP } else { CURSOR_STEP };
             let mut last = match press.gesture {
                 Gesture::Cursor(last) => last,
                 Gesture::Repeat => return Some(Task::none()),
-                Gesture::None if moved.x.hypot(moved.y) <= SLOP => return Some(Task::none()),
+                Gesture::None if !press.begins_cursor(moved, Instant::now()) => {
+                    return Some(Task::none());
+                }
                 Gesture::None => {
                     let start = press.start;
                     let held = self.take_all_tablet_mods();
@@ -1576,12 +1604,12 @@ impl App {
             };
             loop {
                 let step = point - last;
-                if step.x.abs() >= step.y.abs() && step.x.abs() >= CURSOR_STEP.width {
+                if step.x.abs() >= step.y.abs() && step.x.abs() >= distance.width {
                     self.repeat_tablet_key(if step.x < 0.0 { "LEFT" } else { "RGHT" });
-                    last = Point::new(last.x + CURSOR_STEP.width.copysign(step.x), point.y);
-                } else if step.y.abs() > step.x.abs() && step.y.abs() >= CURSOR_STEP.height {
+                    last = Point::new(last.x + distance.width.copysign(step.x), point.y);
+                } else if step.y.abs() > step.x.abs() && step.y.abs() >= distance.height {
                     self.repeat_tablet_key(if step.y < 0.0 { "UP" } else { "DOWN" });
-                    last = Point::new(point.x, last.y + CURSOR_STEP.height.copysign(step.y));
+                    last = Point::new(point.x, last.y + distance.height.copysign(step.y));
                 } else {
                     break;
                 }
@@ -1838,7 +1866,7 @@ impl App {
                             press.gesture = Gesture::Repeat;
                             self.repeat_tablet_key(name);
                         }
-                    } else {
+                    } else if press.gesture == Gesture::None {
                         let press = self.tablet.presses.remove(index);
                         self.open_tablet_popup(&press.key, press.rect, Some(press.finger));
                     }
@@ -2058,7 +2086,7 @@ impl App {
                 row = row.push(
                     widget::container(self.tablet_key_content(option))
                         .center(Length::Fill)
-                        .class(look.class()),
+                        .class(look.class(false)),
                 );
             }
             // Keep the columns if the last row is shorter
@@ -2072,10 +2100,18 @@ impl App {
             widget::container(options)
                 .width(Length::Fixed(popup.rect.width))
                 .height(Length::Fixed(popup.rect.height))
-                .class(Look::Popup.class()),
+                .class(Look::Popup.class(false)),
         )
         .padding([popup.rect.y, 0.0, 0.0, popup.rect.x]);
         stack![board, popup_view].into()
+    }
+
+    /// Whether a finger moves the cursor on the space bar. The other keys fade meanwhile.
+    fn tablet_space_moves(&self) -> bool {
+        self.tablet
+            .presses
+            .iter()
+            .any(|press| press.key.cap.is_space() && matches!(press.gesture, Gesture::Cursor(_)))
     }
 
     fn tablet_key_view(&self, key: &Key) -> Element<'_, Message> {
@@ -2109,13 +2145,14 @@ impl App {
             _ => Look::Special,
         };
 
+        let faded = !key.cap.is_space() && self.tablet_space_moves();
         let content = self.tablet_key_content(key);
         let content = widget::container(content)
             .center(Length::Fill)
-            .class(look.class());
+            .class(look.class(faded));
         let locked =
             matches!(key.cap, Cap::Mod(modifier) if tablet.latch(modifier) == LatchState::Locked);
-        match key.hint.or(locked.then_some('•')) {
+        match key.hint.or(locked.then_some('•')).filter(|_| !faded) {
             Some(hint) => stack![
                 content,
                 widget::container(widget::text(hint.to_string()).size(13))
@@ -2159,6 +2196,11 @@ impl App {
             _ => None,
         };
         match key.cap {
+            Cap::Tap("SPCE") if self.tablet_space_moves() => widget::row::with_capacity(2)
+                .push(icon(include_bytes!("../res/pan-start-symbolic.svg"), 20))
+                .push(icon(include_bytes!("../res/pan-end-symbolic.svg"), 20))
+                .spacing(24)
+                .into(),
             _ if voice_label.is_some() => label(voice_label.unwrap_or_default()),
             _ if let Some(text) = &key.label => {
                 // Long ones have to fit into a key of 48 pixels
@@ -2234,8 +2276,9 @@ enum Look {
 }
 
 impl Look {
-    fn class(self) -> theme::Container<'static> {
-        use cosmic_theme::palette::WithAlpha;
+    /// The label of a faded key is hardly there
+    fn class(self, faded: bool) -> theme::Container<'static> {
+        use cosmic_theme::palette::{Mix, WithAlpha};
 
         theme::Container::custom(move |theme| {
             let cosmic = theme.cosmic();
@@ -2247,6 +2290,8 @@ impl Look {
                 Look::Accent => (cosmic.accent.base, cosmic.accent.on),
                 Look::Popup => (component.pressed, component.on),
             };
+            // Icons ignore transparency
+            let text = if faded { component.base.mix(text, 0.2) } else { text };
             container_style::Style {
                 icon_color: Some(text.into()),
                 text_color: Some(text.into()),
@@ -2468,6 +2513,35 @@ mod tests {
         assert!(!slide.slide(300.0, at(20)));
         assert!((1..40).any(|frame| slide.slide(300.0, at(20 + frame * 16))));
         assert_eq!(slide.offset(), 300.0);
+    }
+
+    #[test]
+    fn the_space_bar_waits_for_a_real_slide() {
+        let began = Instant::now();
+        let press = |cap| Press {
+            finger: None,
+            key: Key::new(cap, 1.0),
+            rect: Rectangle::default(),
+            since: began,
+            began,
+            start: Point::ORIGIN,
+            strip: None,
+            gesture: Gesture::None,
+            undo: None,
+            held: Vec::new(),
+        };
+        let space = press(Cap::Tap("SPCE"));
+        let (soon, later) = (began + SPACE_REST / 2, began + SPACE_REST);
+        assert!(space.begins_cursor(Vector::new(-24.0, 4.0), later));
+        // A tap that rolls over the key, a wandering finger and one that goes down
+        assert!(!space.begins_cursor(Vector::new(40.0, 4.0), soon));
+        assert!(!space.begins_cursor(Vector::new(15.0, 0.0), later));
+        assert!(!space.begins_cursor(Vector::new(30.0, 40.0), later));
+        assert!(press(Cap::Hold("LEFT")).begins_cursor(Vector::new(-15.0, 0.0), soon));
+        assert!(space.types_on_release());
+        let mut moving = space;
+        moving.gesture = Gesture::Cursor(Point::ORIGIN);
+        assert!(!moving.types_on_release());
     }
 
     #[test]
