@@ -31,18 +31,20 @@ use reis::ei::keyboard::KeyState;
 use std::{
     collections::{BTreeMap, HashMap},
     env,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use xkbcommon::xkb;
 
 use crate::{
     App, Message, fl,
-    glide::{Context, Trace, Trail},
+    glide::{self, Context, Trace, Trail},
     layout::{KeyCode, KeyKind},
     layouts::{self, Chord, ChordKey, Layout, Layouts, Modifier, Purpose},
     voice,
     windows::{self, Window},
+    words::Keys,
+    writing,
 };
 
 /// Smallest height of a key, including the gap to the next one
@@ -55,6 +57,8 @@ const MIN_LABEL_WIDTH: f32 = 104.0;
 const PADDING: f32 = 5.0;
 /// Space between a key and the area that belongs to it
 const GAP: f32 = 3.0;
+/// A finger that moves less than this rests
+const STILL: f32 = 2.0;
 /// How far a finger may leave a key before the touch moves to the next key
 const SLOP: f32 = 12.0;
 /// The same for the voice key, where a finger rests for long and leaving it cancels
@@ -222,9 +226,17 @@ pub enum Cap {
     Resize(i32),
     /// Records while it is held
     Voice,
-    /// Takes the place of the last word that was swiped. Without a word the key is not there.
+    /// Takes the place of the last word. Without a word the key is not there.
     Word(String),
+    /// Turns something on or off
+    Switch(Switch),
     Hide,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Switch {
+    Autocorrect,
+    Suggestions,
 }
 
 impl Cap {
@@ -238,7 +250,10 @@ impl Cap {
 
     /// Whether it is offered when choosing a layout
     fn is_choice(&self) -> bool {
-        matches!(self, Self::Choose(_) | Self::KeysOnly | Self::Resize(_))
+        matches!(
+            self,
+            Self::Choose(_) | Self::KeysOnly | Self::Resize(_) | Self::Switch(_)
+        )
     }
 
     fn is_arrow(&self) -> bool {
@@ -307,6 +322,7 @@ impl Key {
             | Cap::Layout(_)
             | Cap::Choose(_)
             | Cap::Word(_)
+            | Cap::Switch(_)
             | Cap::Resize(_) => String::new(),
         }
     }
@@ -729,6 +745,8 @@ pub struct Tablet {
     /// A layout that a key asked for, until another text field is used
     visiting: Option<String>,
     presses: Vec<Press>,
+    /// The keyboard has pressed shift itself, for the start of a sentence
+    auto_shift: bool,
     /// All that are down, also if they do not press a key
     fingers: Vec<Option<Finger>>,
     popup: Option<Popup>,
@@ -793,6 +811,26 @@ fn place(rows: Vec<Vec<Key>>, area: Rectangle) -> Vec<Vec<(Key, Rectangle)>> {
         .collect()
 }
 
+/// Whether a finger is somewhere else than when this was last true. Every message draws the keyboard
+/// again, and the panel reports a resting finger many times a second.
+fn has_moved(finger: Finger, point: Point, down: bool) -> bool {
+    static LAST: Mutex<Vec<(Finger, Point)>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+    if down {
+        last.retain(|(of, _)| *of != finger);
+        last.push((finger, point));
+        return true;
+    }
+    let Some((_, old)) = last.iter_mut().find(|(of, _)| *of == finger) else {
+        return true;
+    };
+    let moved = (point - *old).x.hypot((point - *old).y) >= STILL;
+    if moved {
+        *old = point;
+    }
+    moved
+}
+
 pub fn distance(rect: &Rectangle, point: Point) -> f32 {
     let dx = (rect.x - point.x).max(point.x - rect.x - rect.width);
     let dy = (rect.y - point.y).max(point.y - rect.y - rect.height);
@@ -835,6 +873,7 @@ impl Tablet {
 
     /// Something was typed with a modifier: it is over, unless it is locked or a finger holds it
     fn use_latch(&mut self, modifier: Modifier) {
+        self.auto_shift = false;
         let held = self
             .presses
             .iter()
@@ -1006,8 +1045,8 @@ impl Tablet {
 impl App {
     /// Follow a changed configuration or display. Returns whether the surface height changed.
     pub fn update_tablet_height(&mut self) -> bool {
-        // The row with other words is as high as a row above the letters
-        let strips = self.tablet_strips().len() + usize::from(self.glide.has_row());
+        // The row with words is as high as a row above the letters
+        let strips = self.tablet_strips().len() + usize::from(self.tablet_has_words());
         let rows = if self.tablet_keys_only() {
             0
         } else {
@@ -1090,9 +1129,45 @@ impl App {
             .clamp(*HEIGHTS.start(), *HEIGHTS.end())
     }
 
-    /// Whether the row with other words is shown. The surface has to grow for it first.
+    /// Whether there is a row with words above the keys
+    fn tablet_has_words(&self) -> bool {
+        self.glide.has_row() || self.writing_row() && !self.tablet_keys_only()
+    }
+
+    /// Whether the row with words is shown. The surface has to grow for it first.
     fn tablet_shows_words(&self) -> bool {
-        self.glide.has_row() && self.size.height >= self.surface_rect.height
+        self.tablet_has_words() && self.size.height >= self.surface_rect.height
+    }
+
+    /// The words above the keys
+    fn tablet_words(&self) -> Vec<Key> {
+        let row = self.writing_row();
+        if self.glide.has_others() || !row {
+            let words = self.glide.others().into_iter();
+            let count = if row { writing::OFFERS } else { glide::OTHERS };
+            return words
+                .map(|word| Key::new(Cap::Word(word), 1.0))
+                .take(count)
+                .collect();
+        }
+        let mut keys: Vec<Key> = (self.writing.offers().iter())
+            .map(|offer| {
+                let cap = Cap::Word(offer.word.clone());
+                if offer.typed {
+                    Key::labelled(cap, format!("“{}”", offer.word))
+                } else {
+                    Key::new(cap, 1.0)
+                }
+            })
+            .collect();
+        keys.resize(writing::OFFERS, Key::new(Cap::Word(String::new()), 1.0));
+        keys
+    }
+
+    /// Whether a word takes the place of what was typed with the next space
+    fn is_tablet_correction(&self, word: &str) -> bool {
+        !self.glide.has_others()
+            && (self.writing.offers().iter()).any(|offer| offer.next && offer.word == word)
     }
 
     /// Height above the keys that is not used until the surface has shrunk
@@ -1113,8 +1188,7 @@ impl App {
         };
         let mut placed = Vec::with_capacity(6);
         if self.tablet_shows_words() {
-            let words = self.glide.others().into_iter();
-            let row = words.map(|word| Key::new(Cap::Word(word), 1.0)).collect();
+            let row = self.tablet_words();
             let place_for_it = Rectangle {
                 height: MIN_KEY_HEIGHT,
                 ..area
@@ -1254,6 +1328,36 @@ impl App {
         options
     }
 
+    /// What can be turned on and off, offered with the layouts
+    fn tablet_switches(&self) -> Vec<Key> {
+        vec![
+            Key::labelled(Cap::Switch(Switch::Autocorrect), fl!("autocorrect")),
+            Key::labelled(Cap::Switch(Switch::Suggestions), fl!("suggestions")),
+        ]
+    }
+
+    fn turn_tablet_switch(&mut self, switch: Switch) -> Task<Message> {
+        let (autocorrect, suggestions) = (!self.config.autocorrect, !self.config.suggestions);
+        let saved = match (&self.config_handler, switch) {
+            (Some(handler), Switch::Autocorrect) => {
+                self.config.set_autocorrect(handler, autocorrect).is_ok()
+            }
+            (Some(handler), Switch::Suggestions) => {
+                self.config.set_suggestions(handler, suggestions).is_ok()
+            }
+            (None, _) => false,
+        };
+        if !saved {
+            log::warn!("failed to save a switch");
+            match switch {
+                Switch::Autocorrect => self.config.autocorrect = autocorrect,
+                Switch::Suggestions => self.config.suggestions = suggestions,
+            }
+        }
+        self.reset_writing();
+        self.resize_tablet()
+    }
+
     fn choose_tablet_layout(&mut self, id: Option<String>) -> Task<Message> {
         self.tablet.visiting = None;
         if let Some(key) = self.tablet.choice_key() {
@@ -1310,6 +1414,37 @@ impl App {
         self.tablet.purpose
     }
 
+    /// The application that is typed into
+    pub fn tablet_app(&self) -> Option<&str> {
+        self.tablet.app.as_deref()
+    }
+
+    /// Whether a modifier other than shift applies to the next key
+    pub fn tablet_modified(&self) -> bool {
+        [Modifier::Ctrl, Modifier::Alt, Modifier::Super]
+            .into_iter()
+            .any(|modifier| self.tablet.latch(modifier) != LatchState::Off)
+    }
+
+    /// The next letter is a capital, unless something else comes first
+    pub fn latch_tablet_shift(&mut self) {
+        let latch = &mut self.tablet.latches[Modifier::Shift as usize];
+        if latch.state == LatchState::Off {
+            *latch = Latch {
+                state: LatchState::Once,
+                ..Latch::default()
+            };
+            self.tablet.auto_shift = true;
+        }
+    }
+
+    /// The keyboard has pressed shift, but no letter follows
+    fn release_auto_shift(&mut self) {
+        if std::mem::take(&mut self.tablet.auto_shift) {
+            self.tablet.latches[Modifier::Shift as usize] = Latch::default();
+        }
+    }
+
     /// The layout in use, and the one for the text field if another was chosen by hand
     pub fn tablet_layout_ids(&self) -> [String; 2] {
         let layouts = &self.tablet.layouts;
@@ -1340,13 +1475,7 @@ impl App {
     /// the finger lifts, if words can be swiped now. A word that begins a little too low or too far
     /// to the right must not press Enter or delete anything.
     fn begin_trace(&self, key: &Key, origin: Rectangle, point: Point) -> Option<Trace> {
-        let letter = |key: &Key| match key.cap {
-            Cap::Char { base, .. } if base.is_alphabetic() => Some(base),
-            _ => None,
-        };
-        let modified = [Modifier::Ctrl, Modifier::Alt, Modifier::Super]
-            .into_iter()
-            .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
+        let modified = self.tablet_modified();
         // A finger may hold shift meanwhile
         let alone = (self.tablet.presses.iter()).all(|press| press.key.cap == Cap::Shift);
         let delete = key.cap == Cap::Hold("BKSP");
@@ -1358,15 +1487,33 @@ impl App {
         {
             return None;
         }
-        let letters: Vec<(char, Rectangle)> = self
-            .tablet_board()
-            .into_iter()
-            .flatten()
-            .filter_map(|(key, rect)| Some((letter(&key)?, rect)))
-            .collect();
         let height = self.size.height;
-        let trace = Trace::new(point, Instant::now(), origin, &letters, height);
+        let trace = Trace::new(
+            point,
+            Instant::now(),
+            origin,
+            &self.tablet_letters(),
+            height,
+        );
         Some(if delete { trace.limited() } else { trace })
+    }
+
+    /// The keys with letters
+    fn tablet_letters(&self) -> Vec<(char, Rectangle)> {
+        (self.tablet_board().into_iter().flatten())
+            .filter_map(|(key, rect)| match key.cap {
+                Cap::Char { base, .. } if base.is_alphabetic() => Some((base, rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn tablet_letter_keys(&self) -> Keys {
+        let letters = self.tablet_letters();
+        let size = letters.first().map_or(Size::UNIT, |(_, rect)| rect.size());
+        let middle =
+            |(letter, rect): (char, Rectangle)| (letter, (rect.center_x(), rect.center_y()));
+        Keys::new(letters.into_iter().map(middle), (size.width, size.height))
     }
 
     /// Whether letters come out in upper case, including a caps lock on a physical keyboard
@@ -1421,6 +1568,7 @@ impl App {
         if pressed {
             self.voice.typed();
             self.glide.typed();
+            self.writing.pressed();
         }
         let (Some((device, keyboard)), Some(conn)) = (&self.ei_keyboard, &self.ei_conn) else {
             return;
@@ -1468,6 +1616,7 @@ impl App {
 
     /// Modifiers for a key without a character
     fn take_all_tablet_mods(&mut self) -> Vec<KeyCode> {
+        self.release_auto_shift();
         let mut keys = self.take_tablet_mods();
         if self.tablet.shift() != LatchState::Off && self.tablet.page == Page::Letters {
             keys.extend(self.keycode("LFSH"));
@@ -1573,12 +1722,17 @@ impl App {
 
     /// Backspace takes back a whole word that was just swiped. Returns the keys to release.
     fn press_tablet_backspace(&mut self) -> Vec<KeyCode> {
+        self.release_auto_shift();
+        self.follow_cursor();
         let mut context = self.glide_context();
         let modified = Modifier::ALL
             .into_iter()
             .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
         if modified {
             return self.press_tablet_key("BKSP");
+        }
+        if self.take_back_correction() {
+            return Vec::new();
         }
         if let Some((count, before)) = self.take_glided() {
             // The last one stays pressed, so that holding the key goes on with the text before
@@ -1589,6 +1743,7 @@ impl App {
         } else {
             context.pop();
         }
+        self.writing.letter_deleted();
         let keys = self.press_tablet_key("BKSP");
         self.set_glide_context(context);
         keys
@@ -1624,38 +1779,60 @@ impl App {
                 }
                 Task::none()
             }
-            _ => self.run_tablet_key(&press.key),
+            _ => self.tap_tablet_key(&press),
         }
     }
 
+    /// Do what a key stands for that a finger has tapped
+    pub fn tap_tablet_key(&mut self, press: &Press) -> Task<Message> {
+        // The finger may have moved on to another key
+        let place = press.rect.contains(press.start).then_some(press.start);
+        self.writing.aim(place.map(|place| (place.x, place.y)));
+        self.run_tablet_key(&press.key)
+    }
+
     /// Do what a key stands for
-    pub fn run_tablet_key(&mut self, key: &Key) -> Task<Message> {
+    fn run_tablet_key(&mut self, key: &Key) -> Task<Message> {
         match &key.cap {
             Cap::Char { .. } => {
                 if let Some(c) = self.tablet_char(key) {
-                    let modified = [Modifier::Ctrl, Modifier::Alt, Modifier::Super]
-                        .into_iter()
-                        .any(|modifier| self.tablet.latch(modifier) != LatchState::Off);
-                    // The next word after one that was swiped
-                    if c.is_alphanumeric() && !modified && self.wants_space_after_glide() {
+                    self.follow_cursor();
+                    // The next word after one that is complete
+                    if c.is_alphanumeric()
+                        && !self.tablet_modified()
+                        && self.wants_space_after_glide()
+                    {
                         self.type_tablet_char(' ');
                     }
-                    self.type_tablet_char(c);
+                    if c.is_alphanumeric() || c == '\'' {
+                        self.writing.letter_typed(c);
+                        self.type_tablet_char(c);
+                    } else {
+                        self.end_word(c, |app| app.type_tablet_char(c));
+                    }
                     self.use_tablet_shift();
                 }
+            }
+            Cap::Tap("SPCE") => {
+                self.follow_cursor();
+                self.release_auto_shift();
+                self.end_word(' ', |app| {
+                    let mut context = app.glide_context();
+                    let keys = app.press_tablet_key("SPCE");
+                    // Without modifiers it is a single key
+                    if keys.len() == 1 {
+                        context.push(' ');
+                        app.set_glide_context(context);
+                    }
+                    app.tablet_keys(keys.into_iter(), false);
+                });
             }
             Cap::Hold("BKSP") => {
                 let keys = self.press_tablet_backspace();
                 self.tablet_keys(keys.into_iter(), false);
             }
             Cap::Tap(name) | Cap::Hold(name) => {
-                let mut context = self.glide_context();
                 let keys = self.press_tablet_key(name);
-                // Without modifiers it is a single key
-                if key.cap.is_space() && keys.len() == 1 {
-                    context.push(' ');
-                    self.set_glide_context(context);
-                }
                 self.tablet_keys(keys.into_iter(), false);
             }
             Cap::Chord(chords) => {
@@ -1672,6 +1849,7 @@ impl App {
             Cap::KeysOnly => return self.set_tablet_keys_only(!self.config.keys_only),
             Cap::Resize(step) => return self.change_tablet_height(*step),
             Cap::Shift | Cap::Mod(_) => {
+                self.tablet.auto_shift = false;
                 if let Some(modifier) = key.cap.modifier() {
                     self.tablet.latches[modifier as usize].press(Instant::now());
                 }
@@ -1713,7 +1891,9 @@ impl App {
                     });
                 }
             }
-            Cap::Word(word) => return self.choose_glided(word),
+            Cap::Word(word) if self.glide.has_others() => return self.choose_glided(word),
+            Cap::Word(word) => self.choose_offer(word),
+            Cap::Switch(switch) => return self.turn_tablet_switch(*switch),
             Cap::Hide => return self.hide(true),
             // They need the finger that is on them
             Cap::Voice | Cap::Layouts | Cap::StripPage => {}
@@ -1753,6 +1933,11 @@ impl App {
         };
         options.truncate(columns * max_rows);
         let columns = columns.min(options.len());
+        if key.cap == Cap::Layouts && options.len().div_ceil(columns) < max_rows && columns > 1 {
+            let mut switches = self.tablet_switches();
+            switches.resize(columns, Key::new(Cap::Word(String::new()), 1.0));
+            options.splice(..0, switches);
+        }
         let rows = options.len().div_ceil(columns);
         let option_width = (available / columns as f32).clamp(min_width, max_width);
         let width = option_width * columns as f32;
@@ -1998,6 +2183,7 @@ impl App {
                     Cap::Voice => tasks.push(self.press_voice(finger)),
                     cap => {
                         if let Some(modifier) = cap.modifier() {
+                            self.tablet.auto_shift = false;
                             let latch = &mut self.tablet.latches[modifier as usize];
                             press.undo = Some(*latch);
                             latch.press(since);
@@ -2130,6 +2316,12 @@ impl App {
     }
 
     pub fn update_tablet(&mut self, msg: Msg) -> Task<Message> {
+        let task = self.handle_tablet(msg);
+        self.update_offers();
+        task
+    }
+
+    fn handle_tablet(&mut self, msg: Msg) -> Task<Message> {
         match msg {
             Msg::Touch(touch) => return self.tablet_touch(touch),
             Msg::LongPress(since) => {
@@ -2244,9 +2436,13 @@ impl App {
                 let touch = match event {
                     event::Event::Touch(event) => match event {
                         touch::Event::FingerPressed { id, position } => {
+                            has_moved(id, position, true);
                             Touch::Down(Some(id), Some(position))
                         }
                         touch::Event::FingerMoved { id, position } => {
+                            if !has_moved(id, position, false) {
+                                return None;
+                            }
                             Touch::Move(Some(id), position)
                         }
                         touch::Event::FingerLifted { id, .. } => Touch::Up(Some(id)),
@@ -2318,8 +2514,11 @@ impl App {
             return Subscription::none();
         }
         Subscription::batch([
-            Subscription::run(windows::activated)
-                .map(|windows| Message::Tablet(Msg::Windows(windows))),
+            Subscription::run_with(
+                self.config.autocorrect || self.config.suggestions,
+                |fields| windows::activated(*fields),
+            )
+            .map(|windows| Message::Tablet(Msg::Windows(windows))),
             Subscription::run(layouts::changes)
                 .map(|layouts| Message::Tablet(Msg::Layouts(Box::new(layouts)))),
         ])
@@ -2482,6 +2681,7 @@ impl App {
                 _ => Look::Special,
             },
             Cap::TerminalRow if self.config.terminal_row => Look::Selected,
+            Cap::Word(ref word) if self.is_tablet_correction(word) => Look::Selected,
             Cap::Char { .. } | Cap::Tap("SPCE") => Look::Key,
             _ => Look::Special,
         };
@@ -2515,6 +2715,8 @@ impl App {
         match cap {
             Cap::Choose(id) => chosen() == id.as_ref(),
             Cap::KeysOnly => self.config.keys_only,
+            Cap::Switch(Switch::Autocorrect) => self.config.autocorrect,
+            Cap::Switch(Switch::Suggestions) => self.config.suggestions,
             _ => false,
         }
     }
@@ -2551,7 +2753,11 @@ impl App {
                     _ => 13,
                 };
                 widget::text(text.clone())
-                    .size(if key.cap.is_choice() { 17 } else { size })
+                    .size(if key.cap.is_choice() || matches!(key.cap, Cap::Word(_)) {
+                        17
+                    } else {
+                        size
+                    })
                     .wrapping(cosmic::iced::core::text::Wrapping::None)
                     .into()
             }
@@ -2586,7 +2792,8 @@ impl App {
             Cap::KeysOnly => icon(include_bytes!("../res/keyboard-letters.svg"), 24),
             Cap::Resize(step) => label(if step < 0 { "−" } else { "+" }),
             Cap::Word(ref word) => label(word.clone()),
-            Cap::Chord(_) | Cap::Choose(_) | Cap::StripPage => label(""),
+            Cap::Chord(_) | Cap::Choose(_) | Cap::StripPage | Cap::Switch(_) => label(""),
+
             Cap::Shift => icon(include_bytes!("../res/keycap-shift.svg"), 24),
             Cap::Page(Page::Letters) => label(fl!("letters-page")),
             Cap::Page(Page::Symbols) => label(fl!("symbols-page")),

@@ -33,6 +33,10 @@ pub struct Config {
     pub voice_typing: bool,
     /// Type a word in the tablet layout by swiping over its letters
     pub swipe_typing: bool,
+    /// Correct words that are typed in the tablet layout, and begin sentences with a capital
+    pub autocorrect: bool,
+    /// Offer words in a row above the keys of the tablet layout
+    pub suggestions: bool,
     /// Height of the tablet layout in percent of the normal one, from 70 to 150
     pub keyboard_height: u32,
     /// Show only the rows above the letters, where the layout has some
@@ -75,6 +79,8 @@ impl Default for Config {
             terminal_row: false,
             voice_typing: true,
             swipe_typing: true,
+            autocorrect: true,
+            suggestions: true,
             keyboard_height: 100,
             keys_only: false,
             layout_choices: BTreeMap::new(),

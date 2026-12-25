@@ -41,6 +41,8 @@ use xkbcommon::xkb;
 
 mod ei;
 
+mod field;
+
 mod glide;
 
 use layout::Layout;
@@ -50,7 +52,11 @@ pub mod localize;
 
 mod layouts;
 
+mod learned;
+
 mod menu;
+
+mod spell;
 
 mod tablet;
 
@@ -59,6 +65,8 @@ mod voice;
 mod windows;
 
 mod words;
+
+mod writing;
 
 fn config_theme(config: &Config) -> theme::Theme {
     match config.app_theme {
@@ -311,6 +319,7 @@ pub struct App {
     tablet: tablet::Tablet,
     voice: voice::Voice,
     glide: glide::Glide,
+    writing: writing::Writing,
     gamepads: HashMap<gilrs::GamepadId, GamepadState>,
     gamepad_shown: bool,
     layer: Layer,
@@ -462,6 +471,10 @@ impl App {
         self.tablet_shown = self.config.tablet_layout;
         if self.config.tablet_layout && self.config.voice_typing {
             self.find_voice_program();
+        }
+
+        if self.config.tablet_layout {
+            self.prepare_writing();
         }
 
         self.update_surface_rect();
@@ -773,6 +786,7 @@ impl Application for App {
             tablet: tablet::Tablet::load(),
             voice: voice::Voice::default(),
             glide: glide::Glide::default(),
+            writing: writing::Writing::default(),
             gamepads: HashMap::new(),
             gamepad_shown: false,
             layer: Layer::Top,

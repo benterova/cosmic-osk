@@ -29,6 +29,8 @@ use cosmic::{
 use std::{error::Error, io::ErrorKind};
 use tokio::io::{Interest, unix::AsyncFd};
 
+use crate::field;
+
 /// A window that has the focus
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Window {
@@ -36,9 +38,11 @@ pub struct Window {
     pub app_id: String,
 }
 
-struct Windows {
+pub struct Windows {
     registry: RegistryState,
     info: ToplevelInfoState,
+    /// What the text field reports at the moment
+    pub pending: field::Pending,
 }
 
 impl Windows {
@@ -58,17 +62,22 @@ impl Windows {
 }
 
 /// Lists the windows that have the focus, at first and whenever that changes. Ends at once on a
-/// compositor that does not tell.
-pub fn activated() -> impl futures::Stream<Item = Vec<Window>> {
-    stream::channel(4, |output: Sender<Vec<Window>>| async move {
-        if let Err(err) = follow(output).await {
+/// compositor that does not tell. With `fields`, text fields are followed as well.
+pub fn activated(fields: bool) -> impl futures::Stream<Item = Vec<Window>> {
+    stream::channel(4, move |output: Sender<Vec<Window>>| async move {
+        if let Err(err) = follow(output, fields).await {
             log::warn!("cannot follow the focus of windows: {err}");
         }
+        field::stop();
     })
 }
 
-async fn follow(mut output: Sender<Vec<Window>>) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (conn, mut queue, mut windows) = tokio::task::spawn_blocking(connect).await??;
+async fn follow(
+    mut output: Sender<Vec<Window>>,
+    fields: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (conn, mut queue, mut windows) =
+        tokio::task::spawn_blocking(move || connect(fields)).await??;
     let fd = conn.backend().poll_fd().try_clone_to_owned()?;
     // SAFETY: an `OwnedFd` stays open and the same for as long as `AsyncFd` holds it
     let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
@@ -101,14 +110,21 @@ async fn follow(mut output: Sender<Vec<Window>>) -> Result<(), Box<dyn Error + S
 
 type Connected = (Connection, EventQueue<Windows>, Windows);
 
-fn connect() -> Result<Connected, Box<dyn Error + Send + Sync>> {
+fn connect(fields: bool) -> Result<Connected, Box<dyn Error + Send + Sync>> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let registry = RegistryState::new(&globals);
     let info = ToplevelInfoState::try_new(&registry, &queue.handle())
         .filter(|info| info.cosmic_toplevel_info.is_some())
         .ok_or("the compositor does not support it")?;
-    let mut windows = Windows { registry, info };
+    let mut windows = Windows {
+        registry,
+        info,
+        pending: field::Pending::default(),
+    };
+    if fields {
+        field::listen(&globals, &queue.handle());
+    }
     // The list of windows, then their states
     queue.roundtrip(&mut windows)?;
     queue.roundtrip(&mut windows)?;

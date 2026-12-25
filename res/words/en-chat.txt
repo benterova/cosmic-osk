@@ -1,0 +1,14 @@
+# Words that the other lists lack, written by hand for this keyboard. One group per line: how frequent the words
+# are, on the scale of en.txt, then the words. They are neither corrected nor, below 60, offered.
+130 ok hmm ya yea nah idk omg gonna wanna
+118 lmao tbh rn u ur fr ngl brb imo ty thx pls plz np bro dude guys btw ofc smh ikr wtf af lmfao bruh dunno
+105 lil gonna cuz tho thru ppl msg pic pics vid vids convo app apps info asap jk nvm irl tmr tmrw bday fam sus meh oof yikes yup yall y'all ima imma lemme gimme kinda sorta outta coulda shoulda woulda
+110 fuck fucking shit damn ass hell crap bitch bullshit
+96 fucked fucker fuckin shitty asshole dumbass badass dick piss pissed bastard goddamn motherfucker wtf fuckery shitshow shitpost clusterfuck jackass bitching ffs stfu gtfo dipshit horseshit
+50 cunt pussy whore slut cock tits wanker twat bollocks arse arsehole
+100 GitHub Linux Android iPad iPhone Chromecast Spotify Discord Netflix Reddit TikTok Instagram Twitter Steam Brave Firefox Chrome Bluetooth Wayland Debian Claude ChatGPT OpenAI Anthropic Gmail PayPal Uber Airbnb Amazon Zoom Slack Teams
+88 repo repos config configs kernel firmware bootloader backend frontend localhost json yaml toml html css js async sync init dev devs admin sudo ssh vpn dns cpu gpu ram ssd usb api url regex grep bash zsh systemd wifi hotspot autocorrect touchscreen trackpad homescreen screenshot screenshots emulator Rust Python Docker NixOS Ubuntu Fedora Arch KDE GNOME COSMIC Tailscale Vulkan Samsung Pixel Snapdragon
+80 crypto bitcoin podcast podcasts vibe vibes meme memes emoji emojis selfies hashtag spam scam scammer gaming gamer gamers playlist playlists livestream stream streamer streaming chatbot blog vlog vape vegan keto ramen boba sriracha burrito burritos taco tacos queso
+50 grey lit yeet ahh aww awww eww ugh umm uhh uhm lolol haha hahaha hahahaha hehe hbu wbu wyd idc istg lowkey highkey finna bouta tryna whatcha gotcha betcha aight ight ye yo yuh fs fyi afaik iirc tldr rizz simp stan goated bussin skibidi gyatt sheesh
+50 km cm mm kg lb lbs oz ft ml mph kph kb mb gb tb ghz mhz pdf png jpg jpeg gif mp3 zip rar iso exe apk deb csv sql http https www html php jsx tsx dll ide cli gui ui ux os vm pc tv cd dvd ac dc usa uk eu nyc sf la ny
+50 awk sed chmod chown mkdir rmdir grep curl wget tmux vim nano nvim git npm pnpm cargo rustc pip apt dnf pacman systemctl systemd journalctl dbus udev sysfs procfs fn mut usize impl struct enum const bool int char str vec printf println stdin stdout stderr argv malloc nullptr async wasm webgl opengl uinput evdev xkb osk numpy pytorch pandas postgres sqlite redis nginx kubectl

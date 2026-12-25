@@ -27,7 +27,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
 
-use crate::{App, Message, fl};
+use crate::{App, Message, field, fl};
 
 const PROGRAM: &str = "tablet-dictate";
 /// Exit status of `HELPER` when no recording was started
@@ -55,7 +55,7 @@ const MIN_PRESS: Duration = Duration::from_millis(300);
 const MAX_RECORDING: Duration = Duration::from_secs(110);
 const NOTICE: Duration = Duration::from_millis(2500);
 /// Longest text of one `ei_text.utf8` request, in bytes
-const MAX_TEXT: usize = 254;
+pub const MAX_TEXT: usize = 254;
 
 /// Why the last press typed nothing
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -229,7 +229,7 @@ fn run_helper(
 }
 
 /// Split text into parts of at most `max` bytes, after a space if there is one
-fn split_text(mut text: &str, max: usize) -> Vec<&str> {
+pub fn split_text(mut text: &str, max: usize) -> Vec<&str> {
     let mut parts = Vec::new();
     while text.len() > max {
         let end = text.floor_char_boundary(max);
@@ -470,12 +470,18 @@ impl App {
         Task::none()
     }
 
-    /// Send text for the compositor to commit to the focused text field, or to type with a
-    /// temporary keymap if the application has none. Returns whether that is possible.
+    /// Commit text to the focused text field. If the application has none, the compositor types it
+    /// with a temporary keymap. Returns whether that is possible.
     pub fn type_text(&mut self, text: &str) -> bool {
         let mut context = self.glide_context();
         self.voice.typed();
         self.glide.typed();
+        self.writing.pressed();
+        if field::commit(text) {
+            text.chars().for_each(|c| context.push(c));
+            self.set_glide_context(context);
+            return true;
+        }
         let (Some((device, ei_text)), Some(conn)) = (&self.ei_text, &self.ei_conn) else {
             return false;
         };

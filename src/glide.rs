@@ -216,6 +216,21 @@ pub struct Context {
 }
 
 impl Context {
+    pub fn new(text: &str) -> Self {
+        let mut context = Self::default();
+        text.chars().for_each(|c| context.push(c));
+        context
+    }
+
+    pub fn tail(&self) -> &str {
+        &self.tail
+    }
+
+    /// A word is complete that comes right before the cursor
+    pub fn end_word(&mut self) {
+        self.after_word = !self.tail.is_empty();
+    }
+
     pub fn push(&mut self, c: char) {
         self.after_word = false;
         if c.is_control() {
@@ -245,7 +260,7 @@ impl Context {
     }
 
     /// Whether the last sentence is known to have ended
-    fn is_sentence_start(&self) -> bool {
+    pub fn is_sentence_start(&self) -> bool {
         let text = self.tail.trim_end();
         let Some(rest) = text.strip_suffix(['.', '!', '?']) else {
             return false;
@@ -331,6 +346,11 @@ impl Glide {
         self.row.is_some()
     }
 
+    /// Whether other words can take the place of the last one
+    pub fn has_others(&self) -> bool {
+        self.typed.is_some()
+    }
+
     /// Other words for the last one, padded with empty ones
     pub fn others(&self) -> Vec<String> {
         let mut others = self
@@ -354,10 +374,14 @@ impl App {
             })
     }
 
-    /// Whether words make sense in the text field
+    /// Whether words make sense in the text field and can be swiped
     fn glide_field(&self) -> bool {
+        self.config.swipe_typing && self.word_field()
+    }
+
+    /// Whether words make sense in the text field
+    pub fn word_field(&self) -> bool {
         self.config.tablet_layout
-            && self.config.swipe_typing
             && self.voice.is_harmless()
             && !matches!(self.layer, crate::Layer::Overlay)
             && matches!(
@@ -382,13 +406,26 @@ impl App {
 
     /// The keyboard typed something after what it had typed before
     pub fn set_glide_context(&mut self, context: Context) {
-        if self.glide_field() {
+        if self.word_field() {
+            self.writing.typed(&context);
             self.glide.context = context;
         }
     }
 
+    /// The application has removed what was before this
+    pub fn glide_restarted(&mut self, context: Context) {
+        self.glide.typed = None;
+        self.glide.context = context;
+    }
+
+    /// The cursor is elsewhere
+    pub fn forget_glided(&mut self) {
+        self.glide.forget();
+    }
+
     /// The keyboard is hidden
     pub fn reset_glide(&mut self) {
+        self.reset_writing();
         self.glide = Glide {
             // Reading the list again would hold up the next word
             words: self.glide.words.take(),
@@ -401,6 +438,7 @@ impl App {
     pub fn glide_focus_moved(&mut self) -> Task<Message> {
         if self.quiet_for(ECHO) {
             self.glide.forget();
+            self.reset_writing();
             if let Some(id) = self.glide.row
                 && self.tablet_touched()
             {
@@ -416,18 +454,19 @@ impl App {
     /// Remove the row of other words where words make no sense
     pub fn refresh_glide(&mut self) -> Task<Message> {
         if self.glide_field() {
-            return Task::none();
+            return self.resize_tablet();
         }
-        self.glide.forget();
+        self.glide.typed = None;
+        if !self.word_field() {
+            self.glide.forget();
+            self.reset_writing();
+        }
         self.close_glide_row()
     }
 
     fn close_glide_row(&mut self) -> Task<Message> {
-        if self.glide.row.take().is_some() {
-            self.resize_tablet()
-        } else {
-            Task::none()
-        }
+        self.glide.row = None;
+        self.resize_tablet()
     }
 
     fn open_glide_row(&mut self) -> Task<Message> {
@@ -466,11 +505,12 @@ impl App {
     pub fn finish_glide(&mut self, press: &Press, trace: &Trace) -> Task<Message> {
         let now = Instant::now();
         let farthest = match trace.result() {
-            Traced::Tap => return self.run_tablet_key(&press.key),
+            Traced::Tap => return self.tap_tablet_key(press),
             Traced::Nothing => return Task::none(),
             Traced::Word => FARTHEST,
             Traced::MaybeWord => FARTHEST_DOWN,
         };
+        self.follow_cursor();
         let matches = match &self.glide.words {
             Some(words) => words.find(&trace.places(), &trace.keys, OTHERS + 4),
             None => Vec::new(),
@@ -490,6 +530,7 @@ impl App {
         };
 
         let before = self.glide_context();
+
         let case = match self.tablet_shift_case() {
             Some(true) => Case::All,
             Some(false) => Case::First,
@@ -523,7 +564,7 @@ impl App {
         for c in word.chars() {
             self.type_tablet_char(c);
         }
-        self.glide.context.after_word = !self.glide.context.tail.is_empty();
+        self.glide.context.end_word();
     }
 
     /// Whether a letter that is tapped now belongs to the next word
