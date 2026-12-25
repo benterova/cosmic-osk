@@ -353,6 +353,8 @@ pub struct Glide {
     /// Number of the last word while the row with other words is there
     row: Option<u64>,
     last_row: u64,
+    /// The field has changed while a finger was down, so the row goes later
+    row_leaves: bool,
 }
 
 impl Glide {
@@ -437,6 +439,13 @@ impl App {
     pub fn glide_focus_moved(&mut self) -> Task<Message> {
         if self.glide.last_key.is_none_or(|last| last.elapsed() > ECHO) {
             self.glide.forget();
+            if let Some(id) = self.glide.row
+                && self.tablet_touched()
+            {
+                // The keys must not move under a finger. If it traces a word, the row is needed.
+                self.glide.row_leaves = true;
+                return Task::batch([self.refresh_glide(), row_over(id)]);
+            }
             return self.close_glide_row();
         }
         self.refresh_glide()
@@ -463,6 +472,7 @@ impl App {
         self.glide.last_row += 1;
         let id = self.glide.last_row;
         self.glide.row = Some(id);
+        self.glide.row_leaves = false;
         Task::batch([self.resize_tablet(), row_over(id)])
     }
 
@@ -471,8 +481,11 @@ impl App {
             return Task::none();
         }
         if self.tablet_touched() {
-            // The keys must not move under a finger
+            // A finger may be on one of the words, and the keys must not move under it
             return row_over(id);
+        }
+        if self.glide.row_leaves {
+            return self.close_glide_row();
         }
         // The row stays, empty, until the field changes. Removing it would resize the app in
         // front now and again with the next word.
