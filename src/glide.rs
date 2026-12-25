@@ -435,6 +435,7 @@ impl App {
     pub fn glide_focus_moved(&mut self) -> Task<Message> {
         if self.glide.last_key.is_none_or(|last| last.elapsed() > ECHO) {
             self.glide.forget();
+            return self.close_glide_row();
         }
         self.refresh_glide()
     }
@@ -471,8 +472,10 @@ impl App {
             // The keys must not move under a finger
             return row_over(id);
         }
+        // The row stays, empty, until the field changes. Removing it would resize the app in
+        // front now and again with the next word.
         self.glide.typed = None;
-        self.close_glide_row()
+        Task::none()
     }
 
     /// Get the words before the finger lifts
