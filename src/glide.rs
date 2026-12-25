@@ -344,7 +344,7 @@ struct Typed {
 
 #[derive(Default)]
 pub struct Glide {
-    /// Loaded when a finger begins to trace a word, dropped with the keyboard
+    /// Loaded when a finger first traces a word, and kept
     words: Option<Words>,
     context: Context,
     typed: Option<Typed>,
@@ -426,6 +426,8 @@ impl App {
     /// The keyboard is hidden
     pub fn reset_glide(&mut self) {
         self.glide = Glide {
+            // Reading the list again would hold up the next word
+            words: self.glide.words.take(),
             last_row: self.glide.last_row,
             ..Glide::default()
         };
