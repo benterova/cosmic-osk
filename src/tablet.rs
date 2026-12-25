@@ -2306,8 +2306,16 @@ impl App {
     pub fn tablet_view(&self) -> Element<'_, Message> {
         let mut grid = widget::column::with_capacity(7);
         let excess = self.tablet_excess();
-        if excess > 0.0 {
-            grid = grid.push(widget::space().height(Length::Fixed(excess)));
+        // The spacer and the row of other words always have their places. A widget that moves to
+        // another place in the tree loses its state, and every label would be shaped again. A
+        // height of zero would leave the spacer out.
+        grid = grid.push(widget::space().height(if excess > 0.0 {
+            Length::Fixed(excess)
+        } else {
+            Length::Shrink
+        }));
+        if !self.tablet_shows_words() {
+            grid = grid.push(widget::space());
         }
         for row in self.tablet_board() {
             let mut r = widget::row::with_capacity(row.len() + 1);
@@ -2330,12 +2338,18 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .class(theme::Container::Background);
-        if let Some(drag) = &self.tablet.drag {
-            // Moves the board without changing its size. The surface cuts off the rest.
-            return cosmic::iced::widget::pin(board)
-                .overflow(true)
-                .y(drag.offset())
-                .into();
+        // The tree has the same shape whether a finger drags the keyboard, traces a word, has
+        // options open or does none of these, so that the keys keep their state
+        let offset = self.tablet.drag.as_ref().map_or(0.0, Drag::offset);
+        // Moves the board without changing its size. The surface cuts off the rest.
+        let board = cosmic::iced::widget::pin(board).overflow(true).y(offset);
+        stack![board, self.tablet_overlay()].into()
+    }
+
+    /// What lies over the keys
+    fn tablet_overlay(&self) -> Element<'_, Message> {
+        if self.tablet.drag.is_some() {
+            return widget::space().into();
         }
         if let Some(trace) = self
             .tablet
@@ -2345,10 +2359,10 @@ impl App {
             .find_map(|press| press.trace.as_ref())
         {
             let shift = self.size.height - trace.height;
-            return stack![board, Trail::new(trace, shift)].into();
+            return Element::new(Trail::new(trace, shift));
         }
         let Some(popup) = &self.tablet.popup else {
-            return board.into();
+            return widget::space().into();
         };
 
         let mut options = widget::column::with_capacity(popup.rows());
@@ -2375,14 +2389,14 @@ impl App {
             }
             options = options.push(row.height(Length::Fill));
         }
-        let popup_view = widget::container(
+        widget::container(
             widget::container(options)
                 .width(Length::Fixed(popup.rect.width))
                 .height(Length::Fixed(popup.rect.height))
                 .class(Look::Popup.class(false)),
         )
-        .padding([popup.rect.y, 0.0, 0.0, popup.rect.x]);
-        stack![board, popup_view].into()
+        .padding([popup.rect.y, 0.0, 0.0, popup.rect.x])
+        .into()
     }
 
     /// Whether a finger moves the cursor on the space bar. The other keys fade meanwhile.
