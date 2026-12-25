@@ -973,7 +973,9 @@ impl Application for App {
                     self.config.ime_activation,
                     self.surface_id.is_some(),
                     active,
-                    || self.config.tablet_layout && !desktop_mode(),
+                    // Right after the start the keymap may still be on its way, and nothing can be
+                    // shown without it
+                    || self.layouts.is_some() && self.config.tablet_layout && !desktop_mode(),
                 );
                 self.ime_timeout = match step {
                     //TODO: ideal timeout time?
