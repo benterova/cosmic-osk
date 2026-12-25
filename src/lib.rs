@@ -3,7 +3,7 @@
 use cosmic::{
     Application, Element,
     app::{Core, CosmicFlags, Settings, Task},
-    cosmic_config::{self, CosmicConfigEntry},
+    cosmic_config::{self, ConfigGet, CosmicConfigEntry},
     cosmic_theme, dbus_activation, executor,
     iced::{
         Alignment, Length, Limits, Point, Rectangle, Size, Subscription, Vector, event,
@@ -669,6 +669,41 @@ impl App {
     }
 }
 
+/// What a text field that gets or loses the focus means for the keyboard
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImeStep {
+    Nothing,
+    Show,
+    /// Show or hide after a moment, if nothing else is said by then
+    Wait,
+}
+
+/// `at_once` says whether it can be shown without waiting. Hiding always waits, as the focus may
+/// only move from one field to another.
+fn ime_step(
+    ime_activation: bool,
+    shown: bool,
+    active: bool,
+    at_once: impl FnOnce() -> bool,
+) -> ImeStep {
+    if !ime_activation || shown == active {
+        ImeStep::Nothing
+    } else if active && at_once() {
+        ImeStep::Show
+    } else {
+        ImeStep::Wait
+    }
+}
+
+/// In tablet mode the compositor waits for a tap and lets the focus settle before it tells of a
+/// text field. In desktop mode it passes every change on. Read each time, as the mode can be
+/// switched at any moment.
+fn desktop_mode() -> bool {
+    cosmic_config::Config::new("io.github.cosmic_ext.Tablet", 1)
+        .and_then(|config| config.get::<bool>("desktop_mode"))
+        .unwrap_or(false)
+}
+
 /// Largest key width up to `key_size` at which every row fits into `available` pixels. Rows are
 /// given as their width in keys and the pixels taken by spacers.
 fn fit_key_width(rows: impl Iterator<Item = (f32, usize)>, available: f32, key_size: f32) -> f32 {
@@ -934,14 +969,23 @@ impl Application for App {
                     tasks.push(self.tablet_field_changed(purpose));
                 }
 
-                if self.config.ime_activation && self.surface_id.is_some() != active {
+                let step = ime_step(
+                    self.config.ime_activation,
+                    self.surface_id.is_some(),
+                    active,
+                    || self.config.tablet_layout && !desktop_mode(),
+                );
+                self.ime_timeout = match step {
                     //TODO: ideal timeout time?
-                    self.ime_timeout = Some(ImeTimeout {
+                    ImeStep::Wait => Some(ImeTimeout {
                         active,
                         instant: Instant::now() + Duration::from_millis(100),
-                    });
-                } else {
-                    self.ime_timeout = None;
+                    }),
+                    ImeStep::Show | ImeStep::Nothing => None,
+                };
+                // Only now are the layout and the voice key those of this field
+                if step == ImeStep::Show {
+                    tasks.push(self.show(ShowReason::Ime));
                 }
                 return Task::batch(tasks);
             }
@@ -1803,7 +1847,18 @@ impl Application for App {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_key_width;
+    use super::{ImeStep, fit_key_width, ime_step};
+
+    #[test]
+    fn a_field_shows_the_keyboard_at_once_but_hiding_waits() {
+        assert_eq!(ime_step(true, false, true, || true), ImeStep::Show);
+        // Desktop mode, or the desktop layout
+        assert_eq!(ime_step(true, false, true, || false), ImeStep::Wait);
+        assert_eq!(ime_step(true, true, false, || true), ImeStep::Wait);
+        // Nothing to change, which also drops a pending hide
+        assert_eq!(ime_step(true, true, true, || true), ImeStep::Nothing);
+        assert_eq!(ime_step(false, false, true, || true), ImeStep::Nothing);
+    }
 
     #[test]
     fn keys_keep_their_size_when_they_fit() {
