@@ -538,7 +538,9 @@ impl Dictionary {
             limit -= if before == Some("") { FIRST_NAME } else { NAME };
         }
         let first = found.iter().find(|found| !found.unfinished)?;
-        (first.cost <= limit).then(|| shape.apply(first.word))
+        // A variable or an abbreviation, rather than "a" or "I" with a letter too many
+        let kept = first.word.chars().count() > 1;
+        (kept && first.cost <= limit).then(|| shape.apply(first.word))
     }
 }
 
