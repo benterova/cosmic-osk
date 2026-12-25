@@ -34,18 +34,6 @@ const START: f32 = 38.0;
 const MOVING: f32 = 16.0;
 /// How far a finger may leave the first key and still tap it
 const SLOP: f32 = 12.0;
-/// A finger that went straight down and lifts at this speed, in pixels per second, throws the
-/// keyboard away. At the end of a word it slows down.
-const THROW_SPEED: f32 = 500.0;
-/// The same for one that rests at the end for this long
-const THROW_REST: Duration = Duration::from_millis(600);
-/// Time over which the speed is measured
-const SPEED_TIME: Duration = Duration::from_millis(40);
-/// A finger that did not move for this long before it lifts has no speed
-const STILL: Duration = Duration::from_millis(60);
-/// When nothing arrived for this long, what comes next is late and tells no speed. Touches have no
-/// time of their own.
-const STALL: Duration = Duration::from_millis(35);
 /// A finger that went this far within `UNDERWAY_TIME` does not rest, however slow it is
 const UNDERWAY: f32 = 8.0;
 const UNDERWAY_TIME: Duration = Duration::from_millis(150);
@@ -55,7 +43,7 @@ const OFFER: Duration = Duration::from_secs(10);
 pub const OTHERS: usize = 4;
 /// Paths that are farther from every word, in keys, type nothing
 pub const FARTHEST: f32 = 0.9;
-/// The same if the path may as well be a swipe down
+/// The same if the path may as well be a swipe down that was too short
 const FARTHEST_DOWN: f32 = 0.5;
 /// Number of characters that are remembered
 const TAIL: usize = 32;
@@ -83,7 +71,7 @@ pub struct Trace {
     left: bool,
     /// How far it may go on the first key and still tap it, if that is limited
     limit: Option<f32>,
-    /// It went down as fast as if to throw the keyboard away
+    /// It went straight down so fast that it may not look for a letter
     fell: bool,
     /// How far it went sideways and down
     extent: Size,
@@ -127,7 +115,7 @@ impl Trace {
         self
     }
 
-    /// The finger moved. `falling` tells whether it is as fast as to throw the keyboard away.
+    /// The finger moved. `falling` tells whether it goes down so fast that it may be no word.
     pub fn push(&mut self, point: Point, now: Instant, falling: bool) {
         let start = self.points[0].0;
         self.extent.width = self.extent.width.max((point.x - start.x).abs());
@@ -187,36 +175,8 @@ impl Trace {
         self.extent.height > 1.5 * self.extent.width
     }
 
-    /// Whether the finger went down at once and beyond the letters
-    pub fn is_thrown(&self) -> bool {
-        self.fell && self.is_straight_down() && self.end().y > self.bottom + SLOP
-    }
-
-    /// Speed downwards with which the finger lifts, if that can be told
-    fn speed(&self, now: Instant) -> Option<f32> {
-        let (end, last) = self.points[self.points.len() - 1];
-        if now.saturating_duration_since(last) > STILL {
-            return Some(0.0);
-        }
-        let since = self
-            .points
-            .iter()
-            .rposition(|(_, at)| last.saturating_duration_since(*at) >= SPEED_TIME)
-            .unwrap_or(0);
-        let recent = &self.points[since..];
-        if recent
-            .windows(2)
-            .any(|pair| pair[1].1.saturating_duration_since(pair[0].1) > STALL)
-        {
-            return None;
-        }
-        let (start, at) = recent[0];
-        let time = last.saturating_duration_since(at).as_secs_f32();
-        Some((end.y - start.y) / time.max(0.008))
-    }
-
     /// What a finger did that lifts now
-    fn result(&self, now: Instant) -> Traced {
+    fn result(&self) -> Traced {
         if !self.left {
             return Traced::Tap;
         }
@@ -224,15 +184,10 @@ impl Trace {
             return Traced::Word;
         }
         let down = self.end().y - self.points[0].0.y;
-        let (_, last) = self.points[self.points.len() - 1];
-        if down < 0.4 * self.extent.height {
+        if down < 0.4 * self.extent.height || self.end().y > self.bottom + SLOP {
             Traced::Nothing
-        } else if self.speed(now).is_some_and(|speed| speed >= THROW_SPEED)
-            || now.saturating_duration_since(last) >= THROW_REST
-        {
-            Traced::Throw
         } else {
-            Traced::WordOrThrow
+            Traced::MaybeWord
         }
     }
 
@@ -246,11 +201,9 @@ enum Traced {
     /// The finger stayed on its key
     Tap,
     Word,
-    /// It throws the keyboard away
-    Throw,
-    /// A word if there is one that fits
-    WordOrThrow,
-    /// It began to throw the keyboard away and went back
+    /// A word if there is one that fits well
+    MaybeWord,
+    /// It began to throw the keyboard away, but went back or not far enough
     Nothing,
 }
 
@@ -365,6 +318,10 @@ impl Glide {
         self.last_key = Some(Instant::now());
     }
 
+    fn is_quiet(&self, time: Duration) -> bool {
+        self.last_key.is_none_or(|last| last.elapsed() > time)
+    }
+
     fn forget(&mut self) {
         self.context = Context::default();
         self.typed = None;
@@ -413,6 +370,11 @@ impl App {
                 .all(|id| !WORDLESS.contains(&id.as_str()))
     }
 
+    /// Whether no key was pressed for some time
+    pub fn quiet_for(&self, time: Duration) -> bool {
+        self.glide.is_quiet(time)
+    }
+
     /// What the keyboard typed before the cursor. Typing a key forgets it.
     pub fn glide_context(&self) -> Context {
         self.glide.context.clone()
@@ -437,7 +399,7 @@ impl App {
 
     /// Another text field or window may have the focus
     pub fn glide_focus_moved(&mut self) -> Task<Message> {
-        if self.glide.last_key.is_none_or(|last| last.elapsed() > ECHO) {
+        if self.quiet_for(ECHO) {
             self.glide.forget();
             if let Some(id) = self.glide.row
                 && self.tablet_touched()
@@ -503,13 +465,11 @@ impl App {
     /// A finger that traced a word lifts, or the next one comes down
     pub fn finish_glide(&mut self, press: &Press, trace: &Trace) -> Task<Message> {
         let now = Instant::now();
-        let result = trace.result(now);
-        let farthest = match result {
+        let farthest = match trace.result() {
             Traced::Tap => return self.run_tablet_key(&press.key),
             Traced::Nothing => return Task::none(),
-            Traced::Throw => return self.throw_tablet(),
             Traced::Word => FARTHEST,
-            Traced::WordOrThrow => FARTHEST_DOWN,
+            Traced::MaybeWord => FARTHEST_DOWN,
         };
         let matches = match &self.glide.words {
             Some(words) => words.find(&trace.places(), &trace.keys, OTHERS + 4),
@@ -526,10 +486,7 @@ impl App {
             .filter(|found| found.word.chars().all(|c| self.has_tablet_stroke(c)));
         let first = matches.next().filter(|first| first.distance <= farthest);
         let Some(Match { word, .. }) = first else {
-            return match result {
-                Traced::WordOrThrow => self.throw_tablet(),
-                _ => Task::none(),
-            };
+            return Task::none();
         };
 
         let before = self.glide_context();
@@ -714,11 +671,10 @@ impl<'a, Message: 'a> From<Trail> for Element<'a, Message> {
 mod tests {
     use super::*;
 
-    /// A trace over keys of 80 by 80 pixels, with its result. The finger is at each point after
-    /// that many milliseconds.
-    fn trace(points: &[(f32, f32, u64)], lifts: u64) -> (Trace, Traced) {
+    /// What a finger did over keys of 80 by 80 pixels that is at each point after that many
+    /// milliseconds
+    fn result(points: &[(f32, f32, u64)]) -> Traced {
         let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
         let rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
         let mut letters = Vec::new();
         for (row, line) in rows.iter().enumerate() {
@@ -745,67 +701,36 @@ mod tests {
                 let ms = last.2 + (next.2 - last.2) * step / 10;
                 let moved = point - first;
                 let falling = moved.y >= 44.0 && moved.y > 1.5 * moved.x.abs() && ms <= 300;
-                trace.push(point, at(ms), falling);
+                trace.push(point, start + Duration::from_millis(ms), falling);
             }
             last = *next;
         }
-        let result = trace.result(at(lifts));
-        (trace, result)
+        trace.result()
     }
 
     #[test]
-    fn a_tap_a_word_and_a_throw_are_told_apart() {
-        let result = |points: &[_], lifts| trace(points, lifts).1;
+    fn a_tap_and_a_word_are_told_apart() {
         // Within the first key and a little beyond
-        let (tap, traced) = trace(&[(5.0, 40.0, 0), (75.0, 45.0, 90)], 95);
-        assert_eq!(traced, Traced::Tap);
-        assert!(tap.is_begun() && tap.is_moving());
-        assert_eq!(
-            result(&[(40.0, 40.0, 0), (90.0, 40.0, 60)], 70),
-            Traced::Tap
-        );
+        assert_eq!(result(&[(5.0, 40.0, 0), (75.0, 45.0, 90)]), Traced::Tap);
+        assert_eq!(result(&[(40.0, 40.0, 0), (90.0, 40.0, 60)]), Traced::Tap);
         // To another letter, also straight down if that takes time
+        assert_eq!(result(&[(40.0, 40.0, 0), (300.0, 40.0, 200)]), Traced::Word);
         assert_eq!(
-            result(&[(40.0, 40.0, 0), (300.0, 40.0, 200)], 210),
+            result(&[(40.0, 40.0, 0), (40.0, 200.0, 1300)]),
             Traced::Word
         );
+        // Faster it may be a swipe down that was too short
         assert_eq!(
-            result(&[(40.0, 40.0, 0), (40.0, 200.0, 1300)], 1310),
-            Traced::Word
+            result(&[(40.0, 30.0, 0), (45.0, 150.0, 110)]),
+            Traced::MaybeWord
         );
-        // A little faster it may be either
+        // Such a swipe that leaves the letters or goes back
         assert_eq!(
-            result(&[(40.0, 40.0, 0), (40.0, 200.0, 900)], 910),
-            Traced::WordOrThrow
+            result(&[(40.0, 30.0, 0), (45.0, 280.0, 250)]),
+            Traced::Nothing
         );
-        // Down and lifted at full speed, or far down
-        assert_eq!(
-            result(&[(40.0, 30.0, 0), (45.0, 150.0, 110)], 112),
-            Traced::Throw
-        );
-        assert_eq!(
-            result(&[(40.0, 30.0, 0), (45.0, 200.0, 110)], 1500),
-            Traced::Throw
-        );
-        assert!(
-            trace(&[(40.0, 30.0, 0), (45.0, 280.0, 250)], 260)
-                .0
-                .is_thrown()
-        );
-        // Down, but it slows down at the end
-        let slows = [(40.0, 30.0, 0), (40.0, 180.0, 170), (40.0, 190.0, 230)];
-        assert_eq!(result(&slows, 240), Traced::WordOrThrow);
-        assert!(!trace(&slows, 240).0.is_thrown());
-        // The end arrives late and all at once
-        let (mut late, _) = trace(&[(40.0, 30.0, 0), (40.0, 100.0, 90)], 90);
-        let after = late.points[0].1 + Duration::from_millis(140);
-        for y in [120.0, 140.0, 160.0, 180.0] {
-            late.push(Point::new(40.0, y), after, true);
-        }
-        assert_eq!(late.result(after), Traced::WordOrThrow);
-        // Down and up again
         let back = [(40.0, 30.0, 0), (45.0, 190.0, 100), (45.0, 40.0, 250)];
-        assert_eq!(result(&back, 260), Traced::Nothing);
+        assert_eq!(result(&back), Traced::Nothing);
     }
 
     #[test]
@@ -819,20 +744,20 @@ mod tests {
             let mut trace = begin(700.0);
             trace.push(Point::new(700.0 - limit + 2.0, 190.0), at(100), false);
             assert!(!trace.is_begun());
-            assert_eq!(trace.result(at(110)), Traced::Tap);
+            assert_eq!(trace.result(), Traced::Tap);
             assert!(trace.is_underway(at(110)));
             assert!(!trace.is_underway(at(300)));
             trace.push(Point::new(700.0 - limit - 2.0, 190.0), at(310), false);
             assert!(trace.is_begun());
             // Also when it comes back
             trace.push(Point::new(700.0, 190.0), at(400), false);
-            assert_eq!(trace.result(at(410)), Traced::Word);
+            assert_eq!(trace.result(), Traced::Word);
             // Off the edge
             let mut trace = begin(605.0);
             trace.push(Point::new(585.0, 190.0), at(50), false);
-            assert_eq!(trace.result(at(60)), Traced::Tap);
+            assert_eq!(trace.result(), Traced::Tap);
             trace.push(Point::new(560.0, 190.0), at(80), false);
-            assert_eq!(trace.result(at(90)), Traced::Word);
+            assert_eq!(trace.result(), Traced::Word);
         }
     }
 

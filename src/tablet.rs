@@ -76,9 +76,20 @@ const SPACE_SLOP: f32 = 20.0;
 const SPACE_REST: Duration = Duration::from_millis(80);
 /// How far a finger moves on a row of extra keys to change its page or to fold the letters away
 const SWIPE: f32 = 44.0;
-/// A finger that goes down by `SWIPE` within this time throws the keyboard away. A slower one
-/// looks for its key.
-const THROW: Duration = Duration::from_millis(300);
+/// A finger that goes straight down by `SWIPE` within this time may not look for a letter
+const FALL: Duration = Duration::from_millis(300);
+/// How far a finger that comes down on a key has to go to throw the keyboard away, in rows. It also
+/// has to arrive this close to the lower edge, in rows, where no word leads.
+const THROW_ROWS: f32 = 1.8;
+const THROW_END: f32 = 0.4;
+/// The time it has for that
+const THROW: Duration = Duration::from_millis(450);
+/// The keyboard follows such a finger this many rows behind
+const THROW_LAG: f32 = 1.0;
+/// Right after typing a finger is still typing, however it moves
+const THROW_QUIET: Duration = Duration::from_millis(500);
+/// The keyboard went at least this far when a fast finger lets go of it
+const THROW_LEAST: f32 = 40.0;
 /// Speed in pixels per second at which a lifted finger takes the keyboard with it
 const THROW_SPEED: f32 = 250.0;
 /// Speed in pixels per second at which the keyboard slides out or back
@@ -498,6 +509,10 @@ pub struct Press {
     held: Vec<KeyCode>,
     /// Where the finger went, if it can swipe a word
     trace: Option<Trace>,
+    /// It is the only finger and came down some time after the last key
+    may_throw: bool,
+    /// How far it went sideways
+    aside: f32,
 }
 
 impl Press {
@@ -524,22 +539,36 @@ impl Press {
         }
     }
 
-    /// Whether a finger at `point` throws the keyboard away
-    fn is_thrown(&self, point: Point, now: Instant) -> bool {
-        self.strip.is_none()
-            && self.gesture == Gesture::None
-            && self.held.is_empty()
-            && self.key.cap != Cap::Voice
-            && !self.key.cap.is_arrow()
-            && self.is_falling(point, now)
+    /// Where the finger took hold of the keyboard if it throws it away, at `point` now. `height` is
+    /// that of the surface. A finger on the words above the keys only has to go down by `SWIPE`.
+    fn throws(&self, point: Point, now: Instant, height: f32) -> Option<f32> {
+        let down = point.y - self.start.y;
+        if !self.may_throw
+            || self.strip.is_some()
+            || !matches!(self.gesture, Gesture::None | Gesture::Glide)
+            || !self.held.is_empty()
+            || self.key.cap == Cap::Voice
+            || self.key.cap.is_arrow()
+        {
+            return None;
+        }
+        if matches!(self.key.cap, Cap::Word(_)) {
+            return (down >= SWIPE && down > 1.5 * self.aside).then_some(point.y);
+        }
+        let row = self.rect.height;
+        (down >= THROW_ROWS * row
+            && down > 2.0 * self.aside
+            && point.y >= height - PADDING - THROW_END * row
+            && now.saturating_duration_since(self.began) <= THROW)
+            .then_some(self.start.y + THROW_LAG * row)
     }
 
-    /// Whether a finger went down to `point` so fast that it does not look for a key
+    /// Whether a finger went down to `point` so fast that it may not look for a letter
     fn is_falling(&self, point: Point, now: Instant) -> bool {
         let moved = point - self.start;
         moved.y >= SWIPE
             && moved.y > 1.5 * moved.x.abs()
-            && now.saturating_duration_since(self.began) <= THROW
+            && now.saturating_duration_since(self.began) <= FALL
     }
 
     /// Whether the key types something when the finger lifts
@@ -616,7 +645,8 @@ impl Drag {
             } => {
                 let resting = now.saturating_duration_since(*last) > Duration::from_millis(80);
                 let speed = if resting { 0.0 } else { *speed };
-                speed > THROW_SPEED || speed > -THROW_SPEED && *offset > height * 0.25
+                speed > THROW_SPEED && *offset >= THROW_LEAST
+                    || speed > -THROW_SPEED && *offset > height * 0.25
             }
             Drag::Slide { out, .. } => *out,
         };
@@ -632,7 +662,9 @@ impl Drag {
         let Drag::Slide { offset, out, last } = self else {
             return false;
         };
-        let time = last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
+        let time = last.map_or(0.0, |last| {
+            now.saturating_duration_since(last).as_secs_f32()
+        });
         *last = Some(now);
         let step = SLIDE_SPEED * time.min(0.05);
         *offset = if *out { *offset + step } else { *offset - step }.clamp(0.0, height);
@@ -697,6 +729,8 @@ pub struct Tablet {
     /// A layout that a key asked for, until another text field is used
     visiting: Option<String>,
     presses: Vec<Press>,
+    /// All that are down, also if they do not press a key
+    fingers: Vec<Option<Finger>>,
     popup: Option<Popup>,
     drag: Option<Drag>,
     pointer: Point,
@@ -786,6 +820,7 @@ impl Tablet {
         self.strip_pages.clear();
         self.visiting = None;
         self.presses.clear();
+        self.fingers.clear();
         self.popup = None;
         self.drag = None;
     }
@@ -1301,17 +1336,6 @@ impl App {
         !self.tablet.presses.is_empty()
     }
 
-    /// The keyboard slides out
-    pub fn throw_tablet(&mut self) -> Task<Message> {
-        self.tablet.popup = None;
-        self.tablet.drag = Some(Drag::Slide {
-            offset: 0.0,
-            out: true,
-            last: None,
-        });
-        Task::none()
-    }
-
     /// The path of a finger that came down on a letter, or next to it on a key that can wait until
     /// the finger lifts, if words can be swiped now. A word that begins a little too low or too far
     /// to the right must not press Enter or delete anything.
@@ -1484,7 +1508,7 @@ impl App {
             }),
         };
         let Some(stroke) = stroke else {
-            log::warn!("no way to press {chord:?}");
+            log::warn!("no way to press the keys of a chord");
             return;
         };
         keys.extend(stroke.mods.into_iter().chain([stroke.keycode]));
@@ -1530,7 +1554,7 @@ impl App {
             self.tablet_keys(keys.iter().copied(), true);
             self.tablet_keys(keys.into_iter().rev(), false);
         } else if !self.type_text(c.encode_utf8(&mut [0; 4])) {
-            log::warn!("no way to type {c:?}");
+            log::warn!("no way to type a character");
         }
         if plain {
             context.push(c);
@@ -1843,10 +1867,6 @@ impl App {
             return false;
         };
         trace.push(point, now, falling);
-        if trace.is_thrown() {
-            self.drag_tablet(index, point, now);
-            return true;
-        }
         if press.gesture == Gesture::None && trace.is_begun() {
             press.gesture = Gesture::Glide;
             self.load_words();
@@ -1854,8 +1874,8 @@ impl App {
         self.tablet.presses[index].gesture == Gesture::Glide
     }
 
-    /// The keyboard goes down with a finger
-    fn drag_tablet(&mut self, index: usize, point: Point, now: Instant) {
+    /// The keyboard goes down with a finger that took hold of it at `from`
+    fn drag_tablet(&mut self, index: usize, from: f32, point: Point, now: Instant) {
         let press = self.tablet.presses.remove(index);
         if let Some((modifier, latch)) = press.key.cap.modifier().zip(press.undo) {
             self.tablet.latches[modifier as usize] = latch;
@@ -1864,17 +1884,43 @@ impl App {
         let time = now.saturating_duration_since(press.began).as_secs_f32();
         self.tablet.drag = Some(Drag::Finger {
             finger: press.finger,
-            from: point.y,
-            offset: 0.0,
+            from,
+            offset: (point.y - from).max(0.0),
             speed: (point.y - press.start.y) / time.max(0.01),
             last: now,
         });
+    }
+
+    /// A finger moves. Returns whether it takes the keyboard with it.
+    fn tablet_throw(&mut self, finger: Option<Finger>, point: Point, now: Instant) -> bool {
+        let height = self.size.height;
+        let Some(index) = (self.tablet.presses.iter()).position(|press| press.finger == finger)
+        else {
+            return false;
+        };
+        let press = &mut self.tablet.presses[index];
+        press.aside = press.aside.max((point.x - press.start.x).abs());
+        let from = press.throws(point, now, height);
+        if let Some(from) = from {
+            self.drag_tablet(index, from, point, now);
+        }
+        from.is_some()
     }
 
     fn tablet_touch(&mut self, touch: Touch) -> Task<Message> {
         match touch {
             Touch::Down(finger, point) => {
                 let point = point.unwrap_or(self.tablet.pointer);
+                self.tablet.fingers.retain(|other| *other != finger);
+                self.tablet.fingers.push(finger);
+                let alone = self.tablet.fingers.len() == 1;
+                if !alone {
+                    // Two fingers type
+                    for press in &mut self.tablet.presses {
+                        press.may_throw = false;
+                    }
+                }
+                let quiet = self.quiet_for(THROW_QUIET);
                 // The end of the last touch can get lost when the compositor cancels it
                 let mut tasks = Vec::new();
                 if self.held_voice_key() == Some(finger) {
@@ -1919,9 +1965,8 @@ impl App {
                 let Some((key, rect, strip)) = self.tablet_key_at(point) else {
                     return Task::batch(tasks);
                 };
-                if !matches!(key.cap, Cap::Word(_)) {
-                    log::debug!("touch at {point:?} on {:?} for {:?}", self.size, key.cap);
-                }
+                // Neither the place nor the key, which would tell what is typed
+                log::debug!("touch at a key");
                 let since = Instant::now();
                 let mut press = Press {
                     finger,
@@ -1935,6 +1980,8 @@ impl App {
                     undo: None,
                     held: Vec::new(),
                     trace: None,
+                    may_throw: alone && quiet,
+                    aside: 0.0,
                 };
                 press.trace = match strip {
                     None => self.begin_trace(&press.key, rect, point),
@@ -1971,20 +2018,16 @@ impl App {
                     }
                     return Task::none();
                 }
+                if self.tablet_throw(finger, point, now) {
+                    return Task::none();
+                }
                 if let Some(index) = self
                     .tablet
                     .presses
                     .iter()
                     .position(|press| press.finger == finger && press.trace.is_some())
+                    && self.tablet_trace(index, point)
                 {
-                    if self.tablet_trace(index, point) {
-                        return Task::none();
-                    }
-                } else if let [press] = &self.tablet.presses[..]
-                    && press.finger == finger
-                    && press.is_thrown(point, now)
-                {
-                    self.drag_tablet(0, point, now);
                     return Task::none();
                 }
                 if let Some(popup) = &mut self.tablet.popup
@@ -2029,6 +2072,7 @@ impl App {
                 }
             }
             Touch::Up(finger) => {
+                self.tablet.fingers.retain(|other| *other != finger);
                 if let Some(drag) = &mut self.tablet.drag
                     && matches!(drag, Drag::Finger { finger: of, .. } if *of == finger)
                 {
@@ -2055,6 +2099,7 @@ impl App {
                 }
             }
             Touch::Cancel(finger) => {
+                self.tablet.fingers.retain(|other| *other != finger);
                 if let Some(drag) = &mut self.tablet.drag
                     && matches!(drag, Drag::Finger { finger: of, .. } if *of == finger)
                 {
@@ -2794,11 +2839,14 @@ mod tests {
             speed: 0.0,
             last: start,
         };
-        let out = |drag: Drag, ms| matches!(drag.release(300.0, at(ms)), Drag::Slide { out: true, .. });
+        let out =
+            |drag: Drag, ms| matches!(drag.release(300.0, at(ms)), Drag::Slide { out: true, .. });
         // A flick
         let mut flick = drag();
         flick.follow(120.0, at(16));
-        assert!(out(flick, 20));
+        assert!(!out(flick, 20));
+        flick.follow(145.0, at(32));
+        assert!(out(flick, 36));
         // The same way, but the finger rests before it lifts
         assert!(!out(flick, 400));
         // Far down
@@ -2810,9 +2858,9 @@ mod tests {
         far.follow(150.0, at(532));
         assert!(!out(far, 536));
         // It arrives and never leaves its way
-        let mut slide = flick.release(300.0, at(20));
-        assert!(!slide.slide(300.0, at(20)));
-        assert!((1..40).any(|frame| slide.slide(300.0, at(20 + frame * 16))));
+        let mut slide = flick.release(300.0, at(36));
+        assert!(!slide.slide(300.0, at(36)));
+        assert!((1..40).any(|frame| slide.slide(300.0, at(36 + frame * 16))));
         assert_eq!(slide.offset(), 300.0);
     }
 
@@ -2831,6 +2879,8 @@ mod tests {
             undo: None,
             held: Vec::new(),
             trace: None,
+            may_throw: true,
+            aside: 0.0,
         };
         let space = press(Cap::Tap("SPCE"));
         let (soon, later) = (began + SPACE_REST / 2, began + SPACE_REST);
@@ -2864,5 +2914,226 @@ mod tests {
         latch.used = true;
         latch.release();
         assert_eq!(latch.state, LatchState::Off);
+    }
+
+    /// The upright tablet: 800 by 320 pixels with keys of 79 by 77.5
+    const BOARD: Size = Size::new(800.0, 320.0);
+
+    /// Where a finger is after that many milliseconds
+    type Way = Vec<(Point, u64)>;
+
+    /// The key that a finger comes down on, with letters and the space bar
+    fn key_under(point: Point) -> (Cap, Rectangle) {
+        let row = (((point.y - PADDING) / 77.5).max(0.0) as usize).min(3);
+        let y = PADDING + row as f32 * 77.5;
+        if row == 3 {
+            let rect = Rectangle::new(Point::new(200.0, y), Size::new(320.0, 77.5));
+            return (Cap::Tap("SPCE"), rect);
+        }
+        let left = PADDING + [0.0, 39.5, 118.5][row];
+        let letters = ["qwertyuiop", "asdfghjkl", "zxcvbnm"][row];
+        let column = (((point.x - left) / 79.0).max(0.0) as usize).min(letters.len() - 1);
+        let base = letters.chars().nth(column).unwrap();
+        let corner = Point::new(left + column as f32 * 79.0, y);
+        let rect = Rectangle::new(corner, Size::new(79.0, 77.5));
+        (
+            Cap::Char {
+                base,
+                shifted: base,
+            },
+            rect,
+        )
+    }
+
+    /// A finger that goes from a place along straight ways, each with its duration, 90 times a
+    /// second
+    fn stroke(from: Point, ways: &[(f32, f32, f32)]) -> Way {
+        let mut points = vec![(from, 0)];
+        let (mut at, mut began) = (from, 0.0);
+        for (dx, dy, ms) in ways {
+            let frames = (ms / 11.1).ceil().max(1.0) as usize;
+            for frame in 1..=frames {
+                let part = frame as f32 / frames as f32;
+                let point = Point::new(at.x + part * dx, at.y + part * dy);
+                points.push((point, (began + part * ms) as u64));
+            }
+            (at, began) = (Point::new(at.x + dx, at.y + dy), began + ms);
+        }
+        points
+    }
+
+    /// Whether a finger that goes this way as the only one throws the keyboard away. `words` tells
+    /// whether words can be swiped.
+    fn closes(stroke: &[(Point, u64)], words: bool) -> bool {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (first, last) = (stroke[0].0, stroke[stroke.len() - 1].1);
+        let (cap, rect) = key_under(first);
+        let mut press = Press {
+            finger: None,
+            key: Key::new(cap, 1.0),
+            rect,
+            since: start,
+            began: start,
+            start: first,
+            strip: None,
+            gesture: Gesture::None,
+            undo: None,
+            held: Vec::new(),
+            trace: None,
+            may_throw: true,
+            aside: 0.0,
+        };
+        let mut drag: Option<Drag> = None;
+        for (point, ms) in &stroke[1..] {
+            let now = at(*ms);
+            if let Some(drag) = &mut drag {
+                drag.follow(point.y, now);
+                continue;
+            }
+            let moved = *point - first;
+            press.aside = press.aside.max(moved.x.abs());
+            if let Some(from) = press.throws(*point, now, BOARD.height) {
+                drag = Some(Drag::Finger {
+                    finger: None,
+                    from,
+                    offset: (point.y - from).max(0.0),
+                    speed: moved.y / (*ms as f32 / 1000.0).max(0.01),
+                    last: now,
+                });
+            } else if press.key.cap.is_space() && press.begins_cursor(moved, now) {
+                press.gesture = Gesture::Cursor(*point);
+            } else if words && moved.x.hypot(moved.y) > 38.0 {
+                press.gesture = Gesture::Glide;
+            }
+        }
+        drag.is_some_and(|drag| {
+            let released = drag.release(BOARD.height, at(last + 5));
+            matches!(released, Drag::Slide { out: true, .. })
+        })
+    }
+
+    /// How many of these movements throw the keyboard away. Run with `--nocapture` for the numbers.
+    #[test]
+    fn typing_does_not_throw() {
+        use crate::words::tests::{FINGERS, Random, finger_path, keys, sample};
+        let mut random = Random(0x7a_11);
+        let place = |random: &mut Random, rows: std::ops::Range<f32>| {
+            let row = rows.start + random.uniform() * (rows.end - rows.start);
+            Point::new(210.0 + 300.0 * random.uniform(), PADDING + 77.5 * row)
+        };
+        let count = |name: &str, strokes: Vec<Way>, words: bool| {
+            let thrown = strokes
+                .iter()
+                .filter(|stroke| closes(stroke, words))
+                .count();
+            println!("{name:<42} {words:<5} {thrown:5} of {}", strokes.len());
+            thrown as f32 / strokes.len() as f32
+        };
+        // Taps whose finger slides on while it lifts, by 8 pixels as a rule and up to 90
+        let taps: Vec<Way> = (0..20_000)
+            .map(|_| {
+                let far = if random.uniform() < 0.05 {
+                    30.0 + 60.0 * random.uniform()
+                } else {
+                    8.0 * random.normal().abs()
+                };
+                let aside = far * 0.35 * random.normal();
+                let ms = 50.0 + 110.0 * random.uniform();
+                stroke(place(&mut random, 0.0..4.0), &[(aside, far, ms)])
+            })
+            .collect();
+        let mut worst = 0.0_f32;
+        for words in [true, false] {
+            worst = worst.max(count("sloppy taps", taps.clone(), words));
+        }
+        // Words, at the usual speed and faster
+        let board = keys((79.0, 77.5));
+        for (hurry, name) in [
+            (1.0, "words"),
+            (2.0, "quick words"),
+            (3.0, "very quick words"),
+        ] {
+            let words = sample(0, 1, 6000);
+            let strokes = words.iter().map(|word| {
+                let path = finger_path(word, &board, FINGERS[3].1, &mut random);
+                let at = |(index, (x, y)): (usize, (f32, f32))| {
+                    let point = Point::new(x + PADDING, y + PADDING);
+                    (point, (index as f32 * 16.7 / hurry) as u64)
+                };
+                path.into_iter().enumerate().map(at).collect::<Way>()
+            });
+            let strokes = strokes.filter(|stroke| stroke.len() > 1).collect();
+            worst = worst.max(count(name, strokes, true));
+        }
+        // The cursor on the space bar, with a finger that sinks
+        let slides: Vec<Way> = (0..5000)
+            .map(|_| {
+                let far = (30.0 + 150.0 * random.uniform()).copysign(random.normal());
+                let sinks = 0.25 * far.abs() * random.normal();
+                let ms = 60.0 + 300.0 * random.uniform();
+                stroke(place(&mut random, 3.0..3.6), &[(far, sinks, ms)])
+            })
+            .collect();
+        worst = worst.max(count("space bar slides", slides, true));
+        // Meant to throw it away: from one of the two upper rows off the lower edge
+        let swipes: Vec<Way> = (0..5000)
+            .map(|_| {
+                let from = place(&mut random, 0.1..1.7);
+                let far = BOARD.height - 12.0 * random.uniform() - from.y;
+                let ms = 90.0 + 310.0 * random.uniform();
+                stroke(from, &[(far * 0.15 * random.normal(), far, ms)])
+            })
+            .collect();
+        let meant = count("swipes off the lower edge", swipes.clone(), true).min(count(
+            "swipes off the lower edge",
+            swipes,
+            false,
+        ));
+        assert!(worst < 0.0002, "{worst}");
+        assert!(meant > 0.95, "{meant}");
+    }
+
+    #[test]
+    fn a_throw_needs_a_single_finger_that_did_not_just_type() {
+        let start = Instant::now();
+        let (cap, rect) = key_under(Point::new(300.0, 40.0));
+        let mut press = Press {
+            finger: None,
+            key: Key::new(cap, 1.0),
+            rect,
+            since: start,
+            began: start,
+            start: Point::new(300.0, 40.0),
+            strip: None,
+            gesture: Gesture::None,
+            undo: None,
+            held: Vec::new(),
+            trace: None,
+            may_throw: true,
+            aside: 20.0,
+        };
+        let soon = start + Duration::from_millis(200);
+        let end = Point::new(310.0, 300.0);
+        // The keyboard is one row behind the finger
+        assert_eq!(press.throws(end, soon, 320.0), Some(117.5));
+        // Not down to the last row, too slow, or aside
+        assert_eq!(press.throws(Point::new(310.0, 250.0), soon, 320.0), None);
+        assert_eq!(press.throws(end, start + THROW * 2, 320.0), None);
+        press.aside = 140.0;
+        assert_eq!(press.throws(end, soon, 320.0), None);
+        press.aside = 0.0;
+        press.may_throw = false;
+        assert_eq!(press.throws(end, soon, 320.0), None);
+        // From the words it takes little, at any speed
+        press.may_throw = true;
+        press.key = Key::new(Cap::Word(String::new()), 1.0);
+        press.start.y = 6.0;
+        let late = start + Duration::from_secs(2);
+        assert_eq!(
+            press.throws(Point::new(300.0, 52.0), late, 320.0),
+            Some(52.0)
+        );
+        assert_eq!(press.throws(Point::new(300.0, 40.0), late, 320.0), None);
     }
 }

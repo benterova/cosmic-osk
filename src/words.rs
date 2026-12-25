@@ -86,9 +86,14 @@ impl Keys {
         }
     }
 
-    fn place(&self, letter: usize) -> Option<Place> {
-        let (x, y) = self.places[letter]?;
-        Some((x / self.unit, y / self.unit))
+    /// The middle of a key by its place in the alphabet, in keys
+    pub fn place(&self, letter: usize) -> Option<Place> {
+        Some(self.scaled((*self.places.get(letter)?)?))
+    }
+
+    /// A place in keys
+    pub fn scaled(&self, (x, y): Place) -> Place {
+        (x / self.unit, y / self.unit)
     }
 }
 
@@ -342,29 +347,29 @@ impl Words {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::time::Instant;
 
     /// Repeatable random numbers
-    struct Random(u64);
+    pub struct Random(pub u64);
 
     impl Random {
-        fn uniform(&mut self) -> f32 {
+        pub fn uniform(&mut self) -> f32 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             (self.0 >> 40) as f32 / (1u64 << 24) as f32
         }
 
-        fn normal(&mut self) -> f32 {
+        pub fn normal(&mut self) -> f32 {
             let radius = (-2.0 * self.uniform().max(1e-7).ln()).sqrt();
             radius * (std::f32::consts::TAU * self.uniform()).cos()
         }
     }
 
     /// Keys of a US layout with this size, as the keyboard places them
-    fn keys(size: (f32, f32)) -> Keys {
+    pub fn keys(size: (f32, f32)) -> Keys {
         let rows = [(0.0, "qwertyuiop"), (0.5, "asdfghjkl"), (1.5, "zxcvbnm")];
         let letters = rows.iter().enumerate().flat_map(|(row, (left, letters))| {
             letters.chars().enumerate().map(move |(column, letter)| {
@@ -377,14 +382,14 @@ mod tests {
 
     /// How an artificial finger misses
     #[derive(Clone, Copy)]
-    struct Finger {
+    pub struct Finger {
         /// Standard deviation around each letter, in keys
         miss: f32,
         /// How far it rounds corners, in keys
         round: f32,
     }
 
-    const FINGERS: [(&str, Finger); 4] = [
+    pub const FINGERS: [(&str, Finger); 4] = [
         (
             "exact",
             Finger {
@@ -417,7 +422,7 @@ mod tests {
 
     /// The path of a finger over a word: it aims beside each letter, the whole word is shifted,
     /// corners are rounded and slow, and a touch screen reports it 60 times a second
-    fn finger_path(word: &str, keys: &Keys, finger: Finger, random: &mut Random) -> Vec<Place> {
+    pub fn finger_path(word: &str, keys: &Keys, finger: Finger, random: &mut Random) -> Vec<Place> {
         let shift = (
             random.normal() * finger.miss * 0.4,
             random.normal() * finger.miss * 0.4,
@@ -474,7 +479,7 @@ mod tests {
     }
 
     /// Every `step`th word of the list from the `from`th on
-    fn sample(from: usize, step: usize, count: usize) -> Vec<&'static str> {
+    pub fn sample(from: usize, step: usize, count: usize) -> Vec<&'static str> {
         ENGLISH
             .lines()
             .filter(|line| !line.starts_with(['=', '#']) && line.len() > 1)
