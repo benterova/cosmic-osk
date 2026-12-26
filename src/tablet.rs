@@ -54,6 +54,8 @@ const MIN_KEY_HEIGHT: f32 = 52.0;
 const MIN_OPTION_WIDTH: f32 = 46.0;
 /// The same for options with a longer label
 const MIN_LABEL_WIDTH: f32 = 104.0;
+/// Share of the width that the voice key has at the left end of a row, as wide as a letter
+const VOICE_SHARE: f32 = 0.1;
 /// Space around the keys
 const PADDING: f32 = 5.0;
 /// Space between a key and the area that belongs to it
@@ -765,6 +767,15 @@ pub struct Tablet {
     pointer: Point,
     outputs: HashMap<WlOutput, Size>,
     voice_key: bool,
+    /// The display is wider than high, so that the voice key belongs under the left thumb
+    wide: bool,
+}
+
+/// Puts the voice key at the left end of a row. It has the same place whatever else is in the row.
+fn lead_with_voice(row: &mut Vec<Key>) {
+    let others: f32 = row.iter().map(|key| key.width).sum();
+    let width = others * VOICE_SHARE / (1.0 - VOICE_SHARE);
+    row.insert(0, Key::new(Cap::Voice, width));
 }
 
 /// Height of the keyboard on a display. The normal height is meant for rows of letters, `strips`
@@ -920,6 +931,17 @@ impl Tablet {
             .unwrap_or_default()
     }
 
+    /// Whether the voice key is above the first letter instead of beside the space bar. A layout
+    /// that removes the key or places all keys itself is left alone.
+    fn voice_leads(&self) -> bool {
+        let mut key = vec![Key::new(Cap::Voice, 1.0)];
+        self.layout.replace(&mut key);
+        self.voice_key
+            && self.wide
+            && self.layout.rows.is_none()
+            && key.iter().any(|key| key.cap == Cap::Voice)
+    }
+
     /// Rows above the letters, on their current pages
     fn strips(&self, terminal_row: bool, keys_only: bool) -> Vec<Vec<Key>> {
         let extra = (self.layout.strips.is_empty() && terminal_row)
@@ -940,11 +962,17 @@ impl Tablet {
                 row
             })
             .collect();
-        if keys_only && let Some(last) = strips.last_mut() {
-            if self.voice_key {
-                last.push(Key::new(Cap::Voice, 1.0));
+        let leads = self.voice_leads();
+        if let Some(last) = strips.last_mut() {
+            if keys_only {
+                if self.voice_key && !leads {
+                    last.push(Key::new(Cap::Voice, 1.0));
+                }
+                last.push(Key::new(Cap::KeysOnly, 1.0));
             }
-            last.push(Key::new(Cap::KeysOnly, 1.0));
+            if leads {
+                lead_with_voice(last);
+            }
         }
         strips
     }
@@ -1045,6 +1073,9 @@ impl Tablet {
         ];
         self.layout.replace(&mut left);
         self.layout.replace(&mut right);
+        if self.voice_leads() {
+            left.retain(|key| key.cap != Cap::Voice);
+        }
         let used: f32 = left.iter().chain(&right).map(|key| key.width).sum();
         left.push(Key::new(Cap::Tap("SPCE"), (units - used).max(1.0)));
         left.extend(right);
@@ -1056,13 +1087,6 @@ impl Tablet {
 impl App {
     /// Follow a changed configuration or display. Returns whether the surface height changed.
     pub fn update_tablet_height(&mut self) -> bool {
-        // The row with words is as high as a row above the letters
-        let strips = self.tablet_strips().len() + usize::from(self.tablet_has_words());
-        let rows = if self.tablet_keys_only() {
-            0
-        } else {
-            self.tablet.rows(self.group).len()
-        };
         // The surface spans the width of its display
         let outputs = &self.tablet.outputs;
         let display = outputs
@@ -1071,6 +1095,15 @@ impl App {
             .or_else(|| outputs.values().next())
             .copied()
             .unwrap_or(Size::new(1280.0, 800.0));
+        // It decides which rows there are
+        self.tablet.wide = display.width > display.height;
+        // The row with words is as high as a row above the letters
+        let strips = self.tablet_strips().len() + usize::from(self.tablet_has_words());
+        let rows = if self.tablet_keys_only() {
+            0
+        } else {
+            self.tablet.rows(self.group).len()
+        };
         let limit = self.tablet.layout.max_height;
         let percent = self.tablet_percent();
         let height = board_height(display, rows, strips, limit, percent);
@@ -1140,10 +1173,18 @@ impl App {
             .clamp(*HEIGHTS.start(), *HEIGHTS.end())
     }
 
+    /// Whether the voice key is in the row with words, which is there for it even without words. A
+    /// row of keys above the letters takes the voice key instead.
+    fn voice_leads_words(&self) -> bool {
+        self.tablet.voice_leads() && self.tablet_strips().is_empty()
+    }
+
     /// Whether there is a row with words above the keys
     fn tablet_has_words(&self) -> bool {
         self.voice.needs_row()
-            || self.glide.has_row() || self.writing_row() && !self.tablet_keys_only()
+            || self.voice_leads_words()
+            || self.glide.has_row()
+            || self.writing_row() && !self.tablet_keys_only()
     }
 
     /// Whether the row with words is shown. The surface has to grow for it first.
@@ -1151,8 +1192,24 @@ impl App {
         self.tablet_has_words() && self.size.height >= self.surface_rect.height
     }
 
-    /// The words above the keys
+    /// The row above the keys: words, or what is being dictated
     fn tablet_words(&self) -> Vec<Key> {
+        let mut row = self.tablet_word_keys();
+        if self.voice_leads_words() {
+            lead_with_voice(&mut row);
+        }
+        row
+    }
+
+    fn tablet_word_keys(&self) -> Vec<Key> {
+        if self.voice.row().is_some() && self.tablet.voice_leads() {
+            // A thumb that misses the voice key may not discard anything
+            return vec![
+                Key::new(Cap::VoiceText, 7.0),
+                Key::new(Cap::VoiceCancel, 1.0),
+                Key::new(Cap::VoiceDone, 1.5),
+            ];
+        }
         if self.voice.row().is_some() {
             return vec![
                 Key::new(Cap::VoiceCancel, 1.0),
@@ -3031,6 +3088,7 @@ mod tests {
             {
                 tablet.page = page;
                 tablet.voice_key = voice_key;
+                tablet.wide = width > 800.0;
                 let area = Rectangle::new(
                     Point::new(PADDING, PADDING),
                     Size::new(width - 2.0 * PADDING, 312.0),
@@ -3046,6 +3104,102 @@ mod tests {
                     assert!(last.x + last.width <= width);
                 }
             }
+        }
+    }
+
+    /// Place of the voice key among rows on a display of this width
+    fn voice_place(rows: Vec<Vec<Key>>, width: f32) -> Vec<Rectangle> {
+        let area = Rectangle::new(Point::new(PADDING, 0.0), Size::new(width - 10.0, 52.0));
+        rows.into_iter()
+            .flat_map(|row| place(vec![row], area))
+            .flatten()
+            .filter_map(|(key, rect)| (key.cap == Cap::Voice).then_some(rect))
+            .collect()
+    }
+
+    #[test]
+    fn the_voice_key_is_above_the_first_letter_on_a_wide_display() {
+        let layouts = Layouts::default();
+        for (id, strip, offered) in [
+            (layouts::NORMAL, false, true),
+            (layouts::NORMAL, true, true),
+            ("terminal", false, true),
+            ("url", false, false),
+            ("email", false, false),
+        ] {
+            let mut tablet = Tablet {
+                layouts: Layouts::default(),
+                groups: vec![group("us", "")],
+                layout: layouts.get(id).unwrap(),
+                voice_key: true,
+                wide: true,
+                ..Default::default()
+            };
+            assert_eq!(tablet.voice_leads(), offered, "{id}");
+            let first = place(
+                tablet.rows(0),
+                Rectangle::new(Point::new(PADDING, 52.0), Size::new(1270.0, 312.0)),
+            )[0][0]
+                .clone();
+            assert_eq!(first.0.name(), "q");
+            for page in [Page::Letters, Page::Symbols, Page::MoreSymbols] {
+                tablet.page = page;
+                // Not beside the space bar, which takes the room
+                assert!(voice_place(tablet.rows(0), 1280.0).is_empty(), "{id}");
+                let units = |row: &Vec<Key>| row.iter().map(|key| key.width).sum::<f32>();
+                let rows = tablet.rows(0);
+                assert_eq!(units(&rows[3]), units(&rows[0]).max(10.0), "{id}");
+            }
+            tablet.page = Page::Letters;
+            for keys_only in [false, true] {
+                let strips = tablet.strips(strip, keys_only);
+                let has_strips = !strips.is_empty();
+                let voice = voice_place(strips, 1280.0);
+                assert_eq!(voice.len(), usize::from(offered && has_strips), "{id}");
+                for rect in voice {
+                    assert!((rect.x - first.1.x).abs() < 0.01, "{id} {rect:?}");
+                    assert!((rect.width - first.1.width).abs() < 0.01, "{id} {rect:?}");
+                }
+            }
+
+            // Upright it is beside the space bar, and with the rows alone at their end
+            tablet.wide = false;
+            assert!(!tablet.voice_leads());
+            let rows = tablet.rows(0);
+            let index = rows[3].iter().position(|key| key.cap == Cap::Voice);
+            assert_eq!(index, offered.then_some(2), "{id}");
+            assert!(voice_place(tablet.strips(strip, false), 800.0).is_empty());
+            for row in tablet.strips(strip, true) {
+                assert_eq!(row[row.len() - 2].cap, Cap::Voice, "{id}");
+            }
+
+            // Without voice typing nothing changes with the display
+            tablet.voice_key = false;
+            let upright = tablet.rows(0);
+            tablet.wide = true;
+            assert_eq!(tablet.rows(0), upright);
+            assert!(voice_place(tablet.strips(strip, true), 1280.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_voice_key_keeps_its_place_whatever_is_beside_it() {
+        let word = || Key::new(Cap::Word(String::new()), 1.0);
+        let dictating = vec![
+            Key::new(Cap::VoiceText, 7.0),
+            Key::new(Cap::VoiceCancel, 1.0),
+            Key::new(Cap::VoiceDone, 1.5),
+        ];
+        for mut row in [
+            vec![word(); writing::OFFERS],
+            vec![word(); glide::OTHERS],
+            dictating,
+        ] {
+            lead_with_voice(&mut row);
+            assert_eq!(row[0].cap, Cap::Voice);
+            let rect = voice_place(vec![row], 1280.0)[0];
+            assert!((rect.x - PADDING).abs() < 0.01 && (rect.width - 127.0).abs() < 0.01);
+            assert!(rect.width - 2.0 * GAP >= 48.0);
         }
     }
 

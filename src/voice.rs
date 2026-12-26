@@ -386,7 +386,9 @@ impl App {
         let offered = self.voice_enabled() && self.voice.is_harmless();
         self.offer_voice_key(offered);
         if offered {
-            return Task::batch([self.fetch_left_voice(), self.type_waiting_voice()]);
+            // Its row may come with the key
+            let resized = self.resize_for_voice();
+            return Task::batch([self.fetch_left_voice(), self.type_waiting_voice(), resized]);
         }
         // The recording ends when nothing shows any more that it is going on. Only one that goes on
         // by itself is given a moment, in case that the window comes back.
@@ -806,12 +808,10 @@ impl App {
                 }
                 return self.type_waiting_voice();
             }
-            Msg::Awake(id, cookie) => {
-                match &mut self.voice.session {
-                    Some(session) if session.id == id => session.awake = Some(cookie),
-                    _ => return self.end_awake(Some(cookie)),
-                }
-            }
+            Msg::Awake(id, cookie) => match &mut self.voice.session {
+                Some(session) if session.id == id => session.awake = Some(cookie),
+                _ => return self.end_awake(Some(cookie)),
+            },
             Msg::NoticeOver(id) => {
                 self.voice.notice.take_if(|(notice, _)| *notice == id);
             }

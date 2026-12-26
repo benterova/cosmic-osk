@@ -44,6 +44,9 @@ All fields can be left out.
 In `replace`, a key goes by its character, its name below, or `shift`, `space`, `talk`, `hide`,
 `symbols`, `language` and `layouts`.
 
+On a display that is wider than high, the key for voice typing (`talk`) is at the left end of the row
+above the letters instead of beside the space bar, unless the layout removes it or has `rows`.
+
 ## Keys
 
 | Key | Meaning |
