@@ -39,6 +39,7 @@ use xkbcommon::xkb;
 use crate::{
     App, Message, fl,
     glide::{self, Context, Trace, Trail},
+    kernel::Hurry,
     layout::{KeyCode, KeyKind},
     layouts::{self, Chord, ChordKey, Layout, Layouts, Modifier, Purpose},
     voice,
@@ -2074,6 +2075,7 @@ impl App {
         trace.push(point, now, falling);
         if press.gesture == Gesture::None && trace.is_begun() {
             press.gesture = Gesture::Glide;
+            trace.hurry = Some(Hurry::new());
             self.load_words();
         }
         self.tablet.presses[index].gesture == Gesture::Glide
@@ -3289,7 +3291,10 @@ mod tests {
     /// How many of these movements throw the keyboard away. Run with `--nocapture` for the numbers.
     #[test]
     fn typing_does_not_throw() {
-        use crate::words::tests::{FINGERS, Random, finger_path, keys, sample};
+        use crate::{
+            spell::tests::frequent,
+            words::tests::{FINGERS, Random, finger_path, keys},
+        };
         let mut random = Random(0x7a_11);
         let place = |random: &mut Random, rows: std::ops::Range<f32>| {
             let row = rows.start + random.uniform() * (rows.end - rows.start);
@@ -3327,7 +3332,7 @@ mod tests {
             (2.0, "quick words"),
             (3.0, "very quick words"),
         ] {
-            let words = sample(0, 1, 6000);
+            let words = frequent(6000);
             let strokes = words.iter().map(|word| {
                 let path = finger_path(word, &board, FINGERS[3].1, &mut random);
                 let at = |(index, (x, y)): (usize, (f32, f32))| {

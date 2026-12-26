@@ -41,9 +41,13 @@ use xkbcommon::xkb;
 
 mod ei;
 
+mod encoder;
+
 mod field;
 
 mod glide;
+
+mod kernel;
 
 use layout::Layout;
 mod layout;
@@ -56,7 +60,11 @@ mod learned;
 
 mod menu;
 
+mod sentence;
+
 mod spell;
+
+mod swipe;
 
 mod tablet;
 

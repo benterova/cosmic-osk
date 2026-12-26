@@ -6,6 +6,18 @@ Files: *
 Copyright: System76 <info@system76.com>
 License: GPL-3.0
 
-Files: res/words/en.txt
-Copyright: 2008 The Android Open Source Project
-License: Apache-2.0
+Files: res/words/en.dict
+Copyright: 2008 The Android Open Source Project, the contributors of tatoeba.org
+License: Apache-2.0 and CC-BY-2.0-FR
+
+Files: res/words/swipe.net res/words/test/swipe-reference.bin
+Copyright: 2026 Parth Parekh
+License: Expat
+
+Files: res/words/test/swipes.bin
+Copyright: 2025 FUTO
+License: Expat
+
+Files: res/words/en.context
+Copyright: 2026 Destin Moss, the contributors of tatoeba.org
+License: ODC-By-1.0 and CC-BY-2.0-FR

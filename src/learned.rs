@@ -60,6 +60,10 @@ impl Learned {
         self.words.contains_key(&word.to_lowercase())
     }
 
+    pub fn all(&self) -> impl Iterator<Item = &str> {
+        self.words.values().map(String::as_str)
+    }
+
     /// Words that begin like this
     pub fn beginning(&self, start: &str) -> impl Iterator<Item = &str> {
         let start = start.to_lowercase();
