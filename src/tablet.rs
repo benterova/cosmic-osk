@@ -224,8 +224,12 @@ pub enum Cap {
     KeysOnly,
     /// Changes the height by a percentage
     Resize(i32),
-    /// Records while it is held
+    /// Records while it is held, or from one tap to the next
     Voice,
+    /// The row above the keys while somebody dictates: discard, the last words, and done
+    VoiceCancel,
+    VoiceText,
+    VoiceDone,
     /// Takes the place of the last word. Without a word the key is not there.
     Word(String),
     /// Turns something on or off
@@ -323,6 +327,9 @@ impl Key {
             | Cap::Choose(_)
             | Cap::Word(_)
             | Cap::Switch(_)
+            | Cap::VoiceCancel
+            | Cap::VoiceText
+            | Cap::VoiceDone
             | Cap::Resize(_) => String::new(),
         }
     }
@@ -568,7 +575,10 @@ impl Press {
         {
             return None;
         }
-        if matches!(self.key.cap, Cap::Word(_)) {
+        if matches!(
+            self.key.cap,
+            Cap::Word(_) | Cap::VoiceCancel | Cap::VoiceText | Cap::VoiceDone
+        ) {
             return (down >= SWIPE && down > 1.5 * self.aside).then_some(point.y);
         }
         let row = self.rect.height;
@@ -1131,7 +1141,8 @@ impl App {
 
     /// Whether there is a row with words above the keys
     fn tablet_has_words(&self) -> bool {
-        self.glide.has_row() || self.writing_row() && !self.tablet_keys_only()
+        self.voice.needs_row()
+            || self.glide.has_row() || self.writing_row() && !self.tablet_keys_only()
     }
 
     /// Whether the row with words is shown. The surface has to grow for it first.
@@ -1141,6 +1152,13 @@ impl App {
 
     /// The words above the keys
     fn tablet_words(&self) -> Vec<Key> {
+        if self.voice.row().is_some() {
+            return vec![
+                Key::new(Cap::VoiceCancel, 1.0),
+                Key::new(Cap::VoiceText, 7.0),
+                Key::new(Cap::VoiceDone, 1.5),
+            ];
+        }
         let row = self.writing_row();
         if self.glide.has_others() || !row {
             let words = self.glide.others().into_iter();
@@ -1895,8 +1913,10 @@ impl App {
             Cap::Word(word) => self.choose_offer(word),
             Cap::Switch(switch) => return self.turn_tablet_switch(*switch),
             Cap::Hide => return self.hide(true),
+            Cap::VoiceCancel => return self.cancel_voice(),
+            Cap::VoiceDone => return self.finish_voice(),
             // They need the finger that is on them
-            Cap::Voice | Cap::Layouts | Cap::StripPage => {}
+            Cap::Voice | Cap::VoiceText | Cap::Layouts | Cap::StripPage => {}
         }
         Task::none()
     }
@@ -2668,13 +2688,16 @@ impl App {
         let tablet = &self.tablet;
         let look = match key.cap {
             Cap::Voice => match self.voice.look() {
-                voice::Look::Listening => Look::Accent,
+                voice::Look::Listening | voice::Look::Locked => Look::Accent,
                 voice::Look::Starting | voice::Look::Transcribing => Look::Selected,
                 // Starts when the last recording has ended
                 voice::Look::Idle if pressed => Look::Selected,
                 voice::Look::Idle | voice::Look::Failed => Look::Special,
             },
+            // It does nothing, and the time is on it
+            Cap::VoiceText => Look::Selected,
             _ if pressed => Look::Accent,
+            Cap::VoiceDone => Look::Accent,
             Cap::Shift | Cap::Mod(_) => match key.cap.modifier().map(|m| tablet.latch(m)) {
                 Some(LatchState::Locked) => Look::Accent,
                 Some(LatchState::Once) => Look::Selected,
@@ -2735,6 +2758,8 @@ impl App {
         }
         let tablet = &self.tablet;
         let voice_label = match key.cap {
+            // The row above the keys says it better
+            Cap::Tap("SPCE") if self.voice.row().is_some() && self.tablet_shows_words() => None,
             Cap::Tap("SPCE") => self.voice.label(),
             _ => None,
         };
@@ -2805,11 +2830,52 @@ impl App {
                     icon(include_bytes!("../res/voice-idle.svg"), 24)
                 }
                 voice::Look::Listening => icon(include_bytes!("../res/voice-listening.svg"), 24),
+                voice::Look::Locked => icon(include_bytes!("../res/voice-stop.svg"), 24),
                 voice::Look::Transcribing => {
                     icon(include_bytes!("../res/voice-transcribing.svg"), 24)
                 }
                 voice::Look::Failed => icon(include_bytes!("../res/voice-failed.svg"), 24),
             },
+            Cap::VoiceCancel => icon(include_bytes!("../res/voice-cancel.svg"), 20),
+            Cap::VoiceDone => match self.voice.row() {
+                Some(voice::Row::Kept(_)) => label(fl!("voice-insert")),
+                _ => label(fl!("voice-done")),
+            },
+            Cap::VoiceText => {
+                // About what fits. The rest is cut off.
+                let fits = (self.size.width * 0.7 / 9.0) as usize;
+                let (time, text) = match self.voice.row() {
+                    Some(voice::Row::Dictating(time, "")) => {
+                        let text = match self.voice.look() {
+                            voice::Look::Starting => String::new(),
+                            voice::Look::Transcribing => fl!("voice-transcribing"),
+                            _ => fl!("voice-listening"),
+                        };
+                        (time, text)
+                    }
+                    Some(voice::Row::Dictating(time, text)) => {
+                        (time, voice::end_of(text, fits.saturating_sub(12)))
+                    }
+                    Some(voice::Row::Kept(text)) => {
+                        (None, voice::end_of(text, fits.saturating_sub(4)))
+                    }
+                    None => (None, String::new()),
+                };
+                let listens = matches!(
+                    self.voice.look(),
+                    voice::Look::Listening | voice::Look::Locked
+                );
+                let mut row = widget::row::with_capacity(3)
+                    .spacing(12)
+                    .align_y(Alignment::Center);
+                if listens {
+                    row = row.push(icon(include_bytes!("../res/voice-listening.svg"), 24));
+                }
+                if let Some(time) = time {
+                    row = row.push(label(voice::clock(time)));
+                }
+                row.push(label(text)).into()
+            }
             Cap::Hide => icon(include_bytes!("../res/keyboard-hide.svg"), 24),
         }
     }
