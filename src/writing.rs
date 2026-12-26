@@ -81,7 +81,7 @@ pub struct Writing {
 /// What is before the last word of a text, that word, and the word before it, which is empty at the
 /// start of a sentence. Nothing if the word is part of something else, such as an address, an
 /// option or a name with numbers.
-fn last_word(text: &str) -> Option<(&str, &str, Option<&str>)> {
+pub fn last_word(text: &str) -> Option<(&str, &str, Option<&str>)> {
     let start = |text: &str| text.trim_end_matches(is_in_word).len();
     let quoted = &text[start(text)..];
     let word = quoted.trim_start_matches(['\'', '’']);
@@ -117,7 +117,7 @@ fn ends_word(c: char) -> bool {
 }
 
 impl Writing {
-    fn learned(&mut self) -> &mut Learned {
+    pub fn learned(&mut self) -> &mut Learned {
         self.learned.get_or_insert_with(Learned::load)
     }
 
@@ -232,7 +232,7 @@ impl App {
     }
 
     /// The text before the cursor, if it is certain
-    fn certain_text(&self) -> Option<String> {
+    pub fn certain_text(&self) -> Option<String> {
         let field = field::look();
         if !field.active {
             return None;
@@ -291,7 +291,7 @@ impl App {
         }
     }
 
-    fn load_dictionary(&mut self) -> Option<Dictionary> {
+    pub fn load_dictionary(&mut self) -> Option<Dictionary> {
         if self.writing.dictionary.is_none() {
             self.writing.dictionary = self.group_name().and_then(Dictionary::load);
         }

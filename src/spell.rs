@@ -14,17 +14,20 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::words::{Keys, Place};
+use crate::{
+    encoder::read_ahead,
+    words::{Keys, Place},
+};
 
 const ENGLISH: &[u8] = include_bytes!("../res/words/en.dict");
 
 /// Letters are 1 to 26
-const APOSTROPHE: usize = 27;
+pub const APOSTROPHE: usize = 27;
 const LETTERS: usize = 28;
 /// Longer ones are left alone
 pub const LONGEST: usize = 24;
 
-const NAT: f32 = 12.0;
+pub const NAT: f32 = 12.0;
 /// How far fingers are off the middle of a key as a rule, in keys
 const AIM: f32 = 0.42;
 /// What another letter costs besides the distance, and at most
@@ -179,12 +182,7 @@ impl Dictionary {
 
     /// Read the dictionary from the disk before the first word needs it, which would hold it up
     pub fn warm(&self) {
-        let data = self.data;
-        std::thread::spawn(move || {
-            for page in data.chunks(4096) {
-                std::hint::black_box(page[0]);
-            }
-        });
+        read_ahead(self.data);
     }
 
     fn parse(data: &'static [u8]) -> Self {
@@ -218,7 +216,7 @@ impl Dictionary {
     }
 
     /// The letters that may follow, with their nodes
-    fn children(&self, node: u32) -> impl Iterator<Item = (u8, u32)> + '_ {
+    pub fn children(&self, node: u32) -> impl Iterator<Item = (u8, u32)> + '_ {
         let first = self.u32(self.nodes, node as usize) >> 7;
         let mut next = (first != 0).then_some(first);
         std::iter::from_fn(move || {
@@ -229,13 +227,32 @@ impl Dictionary {
         })
     }
 
-    fn child(&self, node: u32, letter: u8) -> Option<u32> {
+    pub fn child(&self, node: u32, letter: u8) -> Option<u32> {
         let (_, child) = self.children(node).find(|(other, _)| *other == letter)?;
         Some(child)
     }
 
+    /// Number of words
+    pub fn count(&self) -> usize {
+        self.words
+    }
+
+    /// The letter of a node
+    pub fn letter(&self, node: u32) -> u8 {
+        (self.u32(self.nodes, node as usize) & 31) as u8
+    }
+
+    /// What the most frequent word below a node costs at least
+    pub fn least(&self, node: u32) -> f32 {
+        RARITY * f32::from(self.data[self.best + node as usize])
+    }
+
+    pub fn is_offered(&self, word: usize) -> bool {
+        self.data[self.flags + word] & NOT_OFFERED == 0
+    }
+
     /// The number of the word that ends at a node
-    fn word_at(&self, node: u32) -> Option<usize> {
+    pub fn word_at(&self, node: u32) -> Option<usize> {
         if self.u32(self.nodes, node as usize) & ENDS == 0 {
             return None;
         }
@@ -260,7 +277,7 @@ impl Dictionary {
         None
     }
 
-    fn number(&self, word: &str) -> Option<usize> {
+    pub fn number(&self, word: &str) -> Option<usize> {
         let mut node = 0;
         for letter in word.chars() {
             node = self.child(node, code(letter)?)?;
@@ -268,7 +285,7 @@ impl Dictionary {
         self.word_at(node)
     }
 
-    fn text(&self, word: usize) -> &'static str {
+    pub fn text(&self, word: usize) -> &'static str {
         let [from, to] = [word, word + 1].map(|n| self.letters + self.u32(self.text, n) as usize);
         std::str::from_utf8(&self.data[from..to]).unwrap_or_default()
     }
@@ -285,7 +302,7 @@ impl Dictionary {
     }
 
     /// The words that may follow one, or begin a sentence, by number
-    fn followers(&self, before: Option<&str>) -> std::ops::Range<usize> {
+    pub fn followers(&self, before: Option<&str>) -> std::ops::Range<usize> {
         let number = match before {
             None => return 0..0,
             Some("") => self.words,
@@ -298,20 +315,42 @@ impl Dictionary {
         from..to
     }
 
+    /// What it costs that a word follows another one of which that is not known, because the known
+    /// ones are so likely
+    pub fn surprise(&self, followers: &std::ops::Range<usize>) -> f32 {
+        let known: f32 = (followers.clone())
+            .map(|at| (-RARITY * (self.u32(self.followers, at) & 255) as f32 / NAT).exp())
+            .sum();
+        -NAT * (1.0 - known).max(0.25).ln()
+    }
+
+    /// What a word costs after one of which these are the followers, if it is one of them
+    fn follower(&self, word: usize, followers: &std::ops::Range<usize>) -> Option<f32> {
+        let at = self.search(self.followers, followers.clone(), |entry| {
+            (entry >> 8).cmp(&(word as u32))
+        })?;
+        Some(RARITY * (self.u32(self.followers, at) & 255) as f32)
+    }
+
     fn rarity(&self, word: usize, followers: &std::ops::Range<usize>) -> f32 {
-        let own = self.data[self.costs + word];
-        let after = self
-            .search(self.followers, followers.clone(), |entry| {
-                (entry >> 8).cmp(&(word as u32))
-            })
-            .map(|at| (self.u32(self.followers, at) & 255) as u8);
-        let cost = RARITY * f32::from(after.map_or(own, |after| after.min(own)));
-        // "nation's" is hardly ever meant by "nationz"
-        if self.text(word).ends_with("'s") && after.is_none() {
-            cost + NAT
-        } else {
-            cost
+        let own = RARITY * f32::from(self.data[self.costs + word]);
+        match self.follower(word, followers) {
+            Some(after) => after.min(own),
+            // "nation's" is hardly ever meant by "nationz"
+            None if self.text(word).ends_with("'s") => own + NAT,
+            None => own,
         }
+    }
+
+    /// The same for words that were certainly written. `surprise` belongs to the followers.
+    pub fn rarity_after(
+        &self,
+        word: usize,
+        followers: &std::ops::Range<usize>,
+        surprise: f32,
+    ) -> f32 {
+        (self.follower(word, followers))
+            .unwrap_or_else(|| RARITY * f32::from(self.data[self.costs + word]) + surprise)
     }
 
     /// The words that most often follow one, or begin a sentence
@@ -582,9 +621,20 @@ impl Shape {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::words::tests::keys;
+
+    /// The most frequent words of more than one letter
+    pub fn frequent(count: usize) -> Vec<&'static str> {
+        let words = Dictionary::load("English (US)").unwrap();
+        let mut all: Vec<_> = (0..words.count())
+            .filter(|word| words.is_offered(*word) && words.text(*word).len() > 1)
+            .map(|word| (words.data[words.costs + word], words.text(word)))
+            .collect();
+        all.sort_unstable();
+        all.into_iter().take(count).map(|(_, word)| word).collect()
+    }
 
     fn correct(word: &str) -> Option<String> {
         let (words, keys) = (

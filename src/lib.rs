@@ -41,6 +41,8 @@ use xkbcommon::xkb;
 
 mod ei;
 
+mod encoder;
+
 mod field;
 
 mod glide;
@@ -56,7 +58,11 @@ mod learned;
 
 mod menu;
 
+mod sentence;
+
 mod spell;
+
+mod swipe;
 
 mod tablet;
 

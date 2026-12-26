@@ -2,7 +2,7 @@
 
 //! Swipe typing for the tablet layout: a finger goes over the letters of a word without lifting.
 //!
-//! The words come from [`crate::words`]. This part tells such a path from taps and from a swipe
+//! The words come from [`crate::swipe`]. This part tells such a path from taps and from a swipe
 //! down that throws the keyboard away, types the word with the space before it, and offers other
 //! words in a row above the keys. The row makes the keyboard taller for a while, because there the
 //! keys stay where they are and nothing of the application is covered.
@@ -24,8 +24,11 @@ use xkbcommon::xkb;
 use crate::{
     App, Message,
     layouts::Purpose,
+    spell::Dictionary,
+    swipe::{self, Match},
     tablet::{Msg, Press},
-    words::{Keys, Match, Place, Words},
+    words::{Keys, Place},
+    writing::last_word,
 };
 
 /// How far a finger goes until its path is that of a word. It may still turn out to be a tap.
@@ -34,6 +37,8 @@ const START: f32 = 38.0;
 const MOVING: f32 = 16.0;
 /// How far a finger may leave the first key and still tap it
 const SLOP: f32 = 12.0;
+/// How far below the letters a quick word may end, in keys, as "in" and "I'm" often do
+const OVERSHOOT: f32 = 0.5;
 /// A finger that went this far within `UNDERWAY_TIME` does not rest, however slow it is
 const UNDERWAY: f32 = 8.0;
 const UNDERWAY_TIME: Duration = Duration::from_millis(150);
@@ -42,11 +47,11 @@ const OFFER: Duration = Duration::from_secs(10);
 /// Largest number of other words that are offered
 pub const OTHERS: usize = 4;
 /// Paths that are farther from every word, in keys, type nothing
-pub const FARTHEST: f32 = 0.9;
+const FARTHEST: f32 = 1.2;
 /// The same if the path may as well be a swipe down that was too short
-const FARTHEST_DOWN: f32 = 0.5;
+const FARTHEST_DOWN: f32 = 0.75;
 /// Number of characters that are remembered
-const TAIL: usize = 32;
+const TAIL: usize = 80;
 /// A text field that is reported this soon after typing is still the same one
 const ECHO: Duration = Duration::from_millis(500);
 /// Layouts for which words make no sense, whether chosen by hand or for the text field
@@ -63,7 +68,7 @@ pub struct Trace {
     /// The first key
     origin: Rectangle,
     keys: Keys,
-    /// Lower edge of the letters
+    /// Below this a finger does not look for a letter
     bottom: f32,
     /// Height of the surface when the finger came down, which its places refer to
     pub height: f32,
@@ -95,7 +100,8 @@ impl Trace {
         let bottom = letters
             .iter()
             .map(|(_, rect)| rect.y + rect.height)
-            .fold(0.0, f32::max);
+            .fold(0.0, f32::max)
+            + OVERSHOOT * origin.height;
         Self {
             points: vec![(point, now)],
             origin,
@@ -130,9 +136,10 @@ impl Trace {
             }
         };
         self.fell |= falling && self.is_straight_down();
+        let resting = matches!(&self.points[..], [.., a, b] if a.0 == b.0);
         match self.points.last_mut() {
             // A finger that rests must not fill the memory
-            Some(last) if last.0 == point => {}
+            Some(last) if last.0 == point && resting => last.1 = now,
             _ => self.points.push((point, now)),
         }
     }
@@ -184,15 +191,22 @@ impl Trace {
             return Traced::Word;
         }
         let down = self.end().y - self.points[0].0.y;
-        if down < 0.4 * self.extent.height || self.end().y > self.bottom + SLOP {
+        if down < 0.4 * self.extent.height || self.end().y > self.bottom {
             Traced::Nothing
         } else {
             Traced::MaybeWord
         }
     }
 
-    fn places(&self) -> Vec<Place> {
-        self.points.iter().map(|(p, _)| (p.x, p.y)).collect()
+    /// Where the finger was, and how many milliseconds after it came down
+    fn path(&self) -> Vec<(Place, f32)> {
+        let start = self.points[0].1;
+        (self.points.iter())
+            .map(|(p, at)| {
+                let after = at.saturating_duration_since(start);
+                ((p.x, p.y), after.as_secs_f32() * 1000.0)
+            })
+            .collect()
     }
 }
 
@@ -312,8 +326,6 @@ struct Typed {
 
 #[derive(Default)]
 pub struct Glide {
-    /// Loaded when a finger first traces a word, and kept
-    words: Option<Words>,
     context: Context,
     typed: Option<Typed>,
     /// The last time that a key was pressed
@@ -368,7 +380,7 @@ impl App {
     pub fn glide_offered(&self) -> bool {
         // There is no focused window on the lock screen, and none before the login
         self.glide_field()
-            && self.group_name().is_some_and(Words::has_language)
+            && self.group_name().is_some_and(Dictionary::has_language)
             && !self.xkb_state.as_ref().is_some_and(|state| {
                 state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE)
             })
@@ -427,8 +439,6 @@ impl App {
     pub fn reset_glide(&mut self) {
         self.reset_writing();
         self.glide = Glide {
-            // Reading the list again would hold up the next word
-            words: self.glide.words.take(),
             last_row: self.glide.last_row,
             ..Glide::default()
         };
@@ -496,8 +506,10 @@ impl App {
 
     /// Get the words before the finger lifts
     pub fn load_words(&mut self) {
-        if self.glide.words.is_none() {
-            self.glide.words = self.group_name().and_then(Words::load);
+        if let Some(dictionary) = self.load_dictionary() {
+            dictionary.warm();
+            crate::encoder::warm();
+            crate::sentence::warm();
         }
     }
 
@@ -511,10 +523,28 @@ impl App {
             Traced::MaybeWord => FARTHEST_DOWN,
         };
         self.follow_cursor();
-        let matches = match &self.glide.words {
-            Some(words) => words.find(&trace.places(), &trace.keys, OTHERS + 4),
-            None => Vec::new(),
+        let Some(dictionary) = self.load_dictionary() else {
+            return Task::none();
         };
+        let before = self.glide_context();
+        let certain = self.certain_text();
+        let text = certain.as_deref().unwrap_or(before.tail());
+        let line = text.rsplit('\n').next().unwrap_or_default().trim_end();
+        // With the space that will come before the word
+        let spaced = format!("{line} ");
+        let last = if line.is_empty() {
+            certain.is_some().then_some("")
+        } else {
+            last_word(&spaced).and_then(|(.., last)| last)
+        };
+        let matches = swipe::find(
+            &dictionary,
+            self.writing.learned().all(),
+            &trace.path(),
+            &trace.keys,
+            (line, last),
+            OTHERS + 4,
+        );
         log::debug!(
             "a path of {} points took {:?}",
             trace.points.len(),
@@ -529,8 +559,6 @@ impl App {
             return Task::none();
         };
 
-        let before = self.glide_context();
-
         let case = match self.tablet_shift_case() {
             Some(true) => Case::All,
             Some(false) => Case::First,
@@ -539,7 +567,7 @@ impl App {
         };
         let mut others: Vec<String> = Vec::with_capacity(OTHERS);
         let word = case.apply(word);
-        for other in matches.map(|found| case.apply(found.word)) {
+        for other in matches.map(|found| case.apply(&found.word)) {
             if others.len() < OTHERS && other != word && !others.contains(&other) {
                 others.push(other);
             }
@@ -767,7 +795,7 @@ mod tests {
         );
         // Such a swipe that leaves the letters or goes back
         assert_eq!(
-            result(&[(40.0, 30.0, 0), (45.0, 280.0, 250)]),
+            result(&[(40.0, 30.0, 0), (45.0, 300.0, 250)]),
             Traced::Nothing
         );
         let back = [(40.0, 30.0, 0), (45.0, 190.0, 100), (45.0, 40.0, 250)];
