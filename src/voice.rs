@@ -47,6 +47,7 @@ const TAP: Duration = Duration::from_millis(400);
 const DISCARD: Duration = Duration::from_secs(10);
 /// Another window may have the focus for this long, such as a menu, before the recording ends
 const AWAY: Duration = Duration::from_secs(1);
+const GIVE_UP: Duration = Duration::from_secs(3);
 const NOTICE: Duration = Duration::from_millis(2500);
 /// Longest text of one `ei_text.utf8` request, in bytes
 pub const MAX_TEXT: usize = 254;
@@ -444,11 +445,12 @@ impl App {
 
     /// Discard what was not typed yet
     pub fn cancel_voice(&mut self) -> Task<Message> {
-        match &mut self.voice.session {
+        let id = match &mut self.voice.session {
             Some(session) if session.phase != Phase::Cancelled => {
                 session.phase = Phase::Cancelled;
                 session.waiting.clear();
                 tell(&mut session.helper, "cancel");
+                session.id
             }
             Some(_) => return Task::none(),
             None => {
@@ -457,10 +459,12 @@ impl App {
                 }
                 return self.resize_for_voice();
             }
-        }
+        };
         // Only a new press may start the next one
         self.release_voice_key();
         Task::batch([
+            // It ends at once, unless something hangs
+            after(GIVE_UP, Msg::Ended(id)),
             self.voice_notice(Notice::Cancelled),
             self.resize_for_voice(),
         ])
@@ -797,6 +801,8 @@ impl App {
                     && session.windows != self.voice.windows
                 {
                     self.stop_voice();
+                    // A finger that is still down must not go on in the other window
+                    self.release_voice_key();
                 }
                 return self.type_waiting_voice();
             }
