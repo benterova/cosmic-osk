@@ -336,7 +336,7 @@ impl App {
     }
 
     /// A character follows that ends a word: correct it first. Returns what to remember about it.
-    fn correct_word(&mut self) -> Option<(String, String)> {
+    pub fn correct_word(&mut self) -> Option<(String, String)> {
         if !self.config.autocorrect || self.tablet_modified() || !self.writing_field() {
             return None;
         }

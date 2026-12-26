@@ -47,6 +47,8 @@ mod field;
 
 mod glide;
 
+mod kernel;
+
 use layout::Layout;
 mod layout;
 

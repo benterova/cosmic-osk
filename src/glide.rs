@@ -18,12 +18,17 @@ use cosmic::{
         advanced::{Layout, Widget, layout, mouse, renderer, widget::Tree},
     },
 };
-use std::time::{Duration, Instant};
+use std::{
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 use xkbcommon::xkb;
 
 use crate::{
     App, Message,
+    kernel::Hurry,
     layouts::Purpose,
+    sentence::Sentence,
     spell::Dictionary,
     swipe::{self, Match},
     tablet::{Msg, Press},
@@ -50,8 +55,9 @@ pub const OTHERS: usize = 4;
 const FARTHEST: f32 = 1.2;
 /// The same if the path may as well be a swipe down that was too short
 const FARTHEST_DOWN: f32 = 0.75;
-/// Number of characters that are remembered
-const TAIL: usize = 80;
+/// Number of characters that are remembered. Those that an application tells have to end with them.
+const TAIL: usize = 32;
+const _: () = assert!(TAIL < crate::field::TAIL);
 /// A text field that is reported this soon after typing is still the same one
 const ECHO: Duration = Duration::from_millis(500);
 /// Layouts for which words make no sense, whether chosen by hand or for the text field
@@ -68,6 +74,8 @@ pub struct Trace {
     /// The first key
     origin: Rectangle,
     keys: Keys,
+    /// The keys with letters, if it came down on another key
+    ahead: Vec<Rectangle>,
     /// Below this a finger does not look for a letter
     bottom: f32,
     /// Height of the surface when the finger came down, which its places refer to
@@ -80,6 +88,8 @@ pub struct Trace {
     fell: bool,
     /// How far it went sideways and down
     extent: Size,
+    /// It has begun, so that a word is wanted soon
+    pub hurry: Option<Hurry>,
 }
 
 impl Trace {
@@ -97,6 +107,10 @@ impl Trace {
             }),
             (origin.width, origin.height),
         );
+        let mut ahead: Vec<_> = letters.iter().map(|(_, rect)| *rect).collect();
+        if ahead.contains(&origin) {
+            ahead.clear();
+        }
         let bottom = letters
             .iter()
             .map(|(_, rect)| rect.y + rect.height)
@@ -106,12 +120,14 @@ impl Trace {
             points: vec![(point, now)],
             origin,
             keys,
+            ahead,
             bottom,
             height,
             left: false,
             limit: None,
             fell: false,
             extent: Size::ZERO,
+            hurry: None,
         }
     }
 
@@ -198,10 +214,13 @@ impl Trace {
         }
     }
 
-    /// Where the finger was, and how many milliseconds after it came down
+    /// Where the finger was, and after how many milliseconds. The way from another key to the first
+    /// letter is no part of the word.
     fn path(&self) -> Vec<(Place, f32)> {
-        let start = self.points[0].1;
-        (self.points.iter())
+        let on_letter = |(point, _): &(Point, _)| self.ahead.iter().any(|key| key.contains(*point));
+        let first = self.points.iter().position(on_letter).unwrap_or(0);
+        let start = self.points[first].1;
+        (self.points[first..].iter())
             .map(|(p, at)| {
                 let after = at.saturating_duration_since(start);
                 ((p.x, p.y), after.as_secs_f32() * 1000.0)
@@ -328,6 +347,8 @@ struct Typed {
 pub struct Glide {
     context: Context,
     typed: Option<Typed>,
+    /// The text before a word that is being traced, and what may follow it
+    sentence: Option<(String, JoinHandle<Sentence>)>,
     /// The last time that a key was pressed
     last_key: Option<Instant>,
     /// Number of the last word while the row with other words is there
@@ -437,6 +458,9 @@ impl App {
 
     /// The keyboard is hidden
     pub fn reset_glide(&mut self) {
+        // The networks need no memory until the next word
+        crate::kernel::leave(crate::encoder::weights());
+        crate::kernel::leave(crate::sentence::weights());
         self.reset_writing();
         self.glide = Glide {
             last_row: self.glide.last_row,
@@ -509,8 +533,19 @@ impl App {
         if let Some(dictionary) = self.load_dictionary() {
             dictionary.warm();
             crate::encoder::warm();
-            crate::sentence::warm();
+            let (text, _) = self.glide_line();
+            let before = text.clone();
+            let sentence = std::thread::spawn(move || Sentence::new(&dictionary, &before));
+            self.glide.sentence = Some((text, sentence));
         }
+    }
+
+    /// The line before the cursor without spaces at its end, and whether it is certain
+    fn glide_line(&self) -> (String, bool) {
+        let certain = self.certain_text();
+        let text = (certain.as_deref()).unwrap_or(self.glide.context.tail());
+        let line = text.rsplit('\n').next().unwrap_or_default().trim_end();
+        (line.to_string(), certain.is_some())
     }
 
     /// A finger that traced a word lifts, or the next one comes down
@@ -526,23 +561,24 @@ impl App {
         let Some(dictionary) = self.load_dictionary() else {
             return Task::none();
         };
-        let before = self.glide_context();
-        let certain = self.certain_text();
-        let text = certain.as_deref().unwrap_or(before.tail());
-        let line = text.rsplit('\n').next().unwrap_or_default().trim_end();
+        let (line, certain) = self.glide_line();
+        let sentence = (self.glide.sentence.take())
+            .filter(|(text, _)| *text == line)
+            .and_then(|(_, sentence)| sentence.join().ok())
+            .unwrap_or_else(|| Sentence::new(&dictionary, &line));
         // With the space that will come before the word
         let spaced = format!("{line} ");
         let last = if line.is_empty() {
-            certain.is_some().then_some("")
+            certain.then_some("")
         } else {
             last_word(&spaced).and_then(|(.., last)| last)
         };
-        let matches = swipe::find(
+        let mut matches = swipe::find(
             &dictionary,
             self.writing.learned().all(),
             &trace.path(),
             &trace.keys,
-            (line, last),
+            (&sentence, last),
             OTHERS + 4,
         );
         log::debug!(
@@ -551,14 +587,18 @@ impl App {
             now.elapsed()
         );
         // Text that does not come from keys could overtake them
-        let mut matches = matches
-            .iter()
-            .filter(|found| found.word.chars().all(|c| self.has_tablet_stroke(c)));
+        matches.retain(|found| found.word.chars().all(|c| self.has_tablet_stroke(c)));
+        let mut matches = matches.iter();
         let first = matches.next().filter(|first| first.distance <= farthest);
         let Some(Match { word, .. }) = first else {
             return Task::none();
         };
 
+        // A word that was tapped ends here, as with a space
+        if self.glide.context.wants_space() {
+            self.correct_word();
+        }
+        let before = self.glide_context();
         let case = match self.tablet_shift_case() {
             Some(true) => Case::All,
             Some(false) => Case::First,

@@ -104,21 +104,21 @@ impl Ways {
 }
 
 /// The words that a finger may have written, best first. `path` has the milliseconds since its
-/// start. `text` is what comes before the word, and `last` the word at its end, empty at the start
-/// of a sentence. `learned` are words that the user has taught.
+/// start. `sentence` tells what may follow the text before it, and `last` is the word before it, empty
+/// at the start of a sentence. `learned` are words that the user has taught.
 pub fn find<'a>(
     words: &Dictionary,
     learned: impl Iterator<Item = &'a str>,
     path: &[(Place, f32)],
     keys: &Keys,
-    (text, last): (&str, Option<&str>),
+    (sentence, last): (&Sentence, Option<&str>),
     count: usize,
 ) -> Vec<Match> {
     let places = path.iter().map(|(place, _)| *place);
     let (Some(emissions), Some(places)) = (read(path, keys), Path::new(places, keys)) else {
         return Vec::new();
     };
-    let mut found = rank(words, follow(words, &emissions), text, last);
+    let mut found = rank(words, follow(words, &emissions), sentence, last);
     let taught = learned
         .filter(|word| (words.number(word)).is_none_or(|word| !words.is_offered(word)))
         .filter_map(|word| Some((word, spell(&emissions, word)? + SENTENCE * LEARNED)));
@@ -282,12 +282,11 @@ fn spell(emissions: &Emissions, word: &str) -> Option<f32> {
 fn rank(
     words: &Dictionary,
     mut found: Vec<(usize, f32)>,
-    text: &str,
+    sentence: &Sentence,
     last: Option<&str>,
 ) -> Vec<(&'static str, f32)> {
     let followers = words.followers(last);
     let surprise = words.surprise(&followers);
-    let sentence = Sentence::new(words, text);
     let likely: Vec<_> = (found.iter())
         .map(|(word, _)| {
             let pair = words.rarity_after(*word, &followers, surprise) / NAT;
@@ -365,7 +364,14 @@ mod tests {
                 })
                 .collect();
             let last = text.rsplit(' ').next();
-            let found = find(&words, [].into_iter(), &path, &keys, (text, last), 5);
+            let found = find(
+                &words,
+                [].into_iter(),
+                &path,
+                &keys,
+                (&Sentence::new(&words, text), last),
+                5,
+            );
             let place = (found.iter()).position(|found| plain(&found.word) == plain(word));
             all += 1;
             first += usize::from(place == Some(0));
@@ -379,6 +385,7 @@ mod tests {
     #[test]
     fn artificial_fingers_find_common_words() {
         let words = dictionary();
+        let start = Sentence::new(&words, "");
         for size in SIZES {
             let keys = keys(size);
             for (hand, finger) in FINGERS {
@@ -387,7 +394,7 @@ mod tests {
                 let mut found = [0; 2];
                 for word in &list {
                     let path = timed(finger_path(word, &keys, finger, &mut random));
-                    let matches = find(&words, [].into_iter(), &path, &keys, ("", None), 5);
+                    let matches = find(&words, [].into_iter(), &path, &keys, (&start, None), 5);
                     let place =
                         (matches.iter()).position(|found| plain(&found.word) == plain(word));
                     found[0] += usize::from(place == Some(0));
@@ -409,7 +416,14 @@ mod tests {
             let write = |letters: &str, text: &str| {
                 let path = finger_path(letters, &keys, FINGERS[1].1, &mut Random(11));
                 let last = text.rsplit(' ').next();
-                find(&words, [].into_iter(), &timed(path), &keys, (text, last), 5)
+                find(
+                    &words,
+                    [].into_iter(),
+                    &timed(path),
+                    &keys,
+                    (&Sentence::new(&words, text), last),
+                    5,
+                )
             };
             for (letters, text, expected, other) in [
                 ("im", "", "I'm", None),
@@ -445,11 +459,12 @@ mod tests {
         let words = dictionary();
         let keys = keys(SIZES[1]);
         let path = timed(finger_path("zapfast", &keys, FINGERS[1].1, &mut Random(5)));
+        let start = Sentence::new(&words, "");
         let learned = ["yeehaw", "Zapfast", "the", "na\u{ef}ve"];
-        let found = find(&words, learned.into_iter(), &path, &keys, ("", None), 5);
+        let found = find(&words, learned.into_iter(), &path, &keys, (&start, None), 5);
         assert_eq!(found[0].word, "Zapfast");
         let path = timed(finger_path("the", &keys, FINGERS[1].1, &mut Random(5)));
-        let found = find(&words, learned.into_iter(), &path, &keys, ("", None), 5);
+        let found = find(&words, learned.into_iter(), &path, &keys, (&start, None), 5);
         assert_eq!(found[0].word, "the");
         assert!(found.iter().skip(1).all(|found| found.word != "the"));
     }
@@ -457,8 +472,9 @@ mod tests {
     #[test]
     fn some_paths_are_no_words() {
         let words = dictionary();
+        let start = Sentence::new(&words, "");
         let find = |path: &[(Place, f32)], keys: &Keys| {
-            find(&words, [].into_iter(), path, keys, ("", None), 5)
+            find(&words, [].into_iter(), path, keys, (&start, None), 5)
         };
         let keys = keys(SIZES[1]);
         assert!(find(&[], &keys).is_empty());

@@ -7,7 +7,7 @@
 //! rest. Its weights stay in the file of the program until they are needed.
 
 use crate::{
-    encoder::{Aligned, add_product, read_ahead, sigmoid},
+    encoder::{Aligned, add_product, sigmoid},
     spell::Dictionary,
 };
 
@@ -128,9 +128,9 @@ fn tanh(x: f32) -> f32 {
     2.0 * sigmoid(2.0 * x) - 1.0
 }
 
-/// Read the weights from the disk before the first word needs them
-pub fn warm() {
-    read_ahead(&ENGLISH.0);
+/// All of the weights
+pub fn weights() -> &'static [u8] {
+    &ENGLISH.0
 }
 
 /// How likely words are after a text

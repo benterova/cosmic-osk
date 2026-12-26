@@ -39,6 +39,7 @@ use xkbcommon::xkb;
 use crate::{
     App, Message, fl,
     glide::{self, Context, Trace, Trail},
+    kernel::Hurry,
     layout::{KeyCode, KeyKind},
     layouts::{self, Chord, ChordKey, Layout, Layouts, Modifier, Purpose},
     voice,
@@ -2054,6 +2055,7 @@ impl App {
         trace.push(point, now, falling);
         if press.gesture == Gesture::None && trace.is_begun() {
             press.gesture = Gesture::Glide;
+            trace.hurry = Some(Hurry::new());
             self.load_words();
         }
         self.tablet.presses[index].gesture == Gesture::Glide

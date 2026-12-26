@@ -236,6 +236,11 @@ fn features(kernels: &[f32], path: &[Place; POINTS]) -> [f32; POINTS * FEATURES]
     features
 }
 
+/// All of the weights
+pub fn weights() -> &'static [u8] {
+    &WEIGHTS.0
+}
+
 /// Read the weights from the disk before the first word needs them
 pub fn warm() {
     read_ahead(&WEIGHTS.0);

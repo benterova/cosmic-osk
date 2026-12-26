@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// Number of characters before the cursor that are kept
-const TAIL: usize = 64;
+pub const TAIL: usize = 64;
 /// An application has shown a key after this time, also on a busy tablet
 pub const LAG: Duration = Duration::from_millis(300);
 
